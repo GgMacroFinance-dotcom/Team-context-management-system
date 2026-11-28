@@ -1,11 +1,13 @@
 // 在网页上改一条的正文（docs/editor.md E1）：可以输入的 ProseMirror，加上 commands.ts 里的命令和快捷键。
 // 保存不在这里做，审核页拿 `markdown()` 发给 `/api/items/{id}/edit`，带上打开时的版本号。
 
+import type { Slice } from "prosemirror-model";
 import { EditorState, Plugin } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
 
 import { editPlugins } from "./commands.ts";
 import { UnsupportedError, normalize, toDoc, toMarkdown } from "./markdown.ts";
+import { cleanHTML, clipboardParser, markdownSlice, preferMarkdown, sliceToMarkdown } from "./paste.ts";
 import { schema } from "./schema.ts";
 
 export interface Editing {
@@ -36,6 +38,29 @@ const taskClick = new Plugin({
   },
 });
 
+/** 粘贴、复制（规则见 paste.ts）。 */
+const clipboard = new Plugin({
+  props: {
+    // 返回空时 prosemirror-view 照纯文本一行一段放进去（类型上写的是一定返回 Slice，实际允许空）。
+    clipboardTextParser: (text, _context, plain) => (plain ? null : markdownSlice(text)) as unknown as Slice,
+    clipboardParser: clipboardParser(),
+    transformPastedHTML: (html) => cleanHTML(html),
+    clipboardTextSerializer: (slice) => sliceToMarkdown(slice),
+    // 剪贴板里有 HTML 但只是代码编辑器上了色的 Markdown：用纯文本读。
+    handlePaste(view, event) {
+      const data = event.clipboardData;
+      if (!data || view.state.selection.$from.parent.type.spec.code) return false;
+      const text = data.getData("text/plain");
+      const html = data.getData("text/html");
+      if (!html || !preferMarkdown(text, html)) return false;
+      const slice = markdownSlice(text);
+      if (!slice) return false;
+      view.dispatch(view.state.tr.replaceSelection(slice).scrollIntoView().setMeta("uiEvent", "paste"));
+      return true;
+    },
+  },
+});
+
 /** 在 `el` 里打开一条正文来改。`onChange` 在每次改动以后调。 */
 export function editBody(
   el: HTMLElement,
@@ -51,7 +76,7 @@ export function editBody(
   }
   const original = normalize(markdown);
   const view: EditorView = new EditorView(el, {
-    state: EditorState.create({ doc, plugins: [...editPlugins(), taskClick] }),
+    state: EditorState.create({ doc, plugins: [...editPlugins(), taskClick, clipboard] }),
     attributes: { class: "tcms-body editing", spellcheck: "false" },
     dispatchTransaction(tr) {
       view.updateState(view.state.apply(tr));
