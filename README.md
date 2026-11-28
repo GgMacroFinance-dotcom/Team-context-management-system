@@ -38,12 +38,9 @@ tcms serve --listen 0.0.0.0:7341 --allowed-host ctx.example.com   # 对外提供
 TCMS_TOKEN=tcms_... tcms serve --stdio                        # 给同机、由 agent 启动的进程用
 TCMS_REMOTE=origin tcms sync                                  # 和远端同步一次：拉、更新索引、推（https 远端的令牌放在 TCMS_GIT_TOKEN）
 TCMS_REMOTE=origin TCMS_WEBHOOK_SECRET=... tcms serve        # 再接远端的推送通知 POST /hooks/push，推上去马上同步
-TCMS_AFFINE_WORKSPACE=... tcms serve                         # 再一直跟着和 AFFiNE 同步（连 AFFiNE 的环境变量见 docs/affine-sync.md 7.3、7.4；审核页里的“和 AFFiNE 同步”见 7.5；提议显示成 AFFiNE 评论见 7.6，评论里的链接用 TCMS_PUBLIC_URL）
 tcms bench index --check                                      # 索引基准
 tcms bench read --check                                       # 读的基准：编包、检索、找晋升候选
 tcms bench serve --check                                      # 服务的基准：起 tcms serve --stdio 子进程，用 MCP 客户端量
-tcms bench affine --check                                     # 和 AFFiNE 同步的基准：接上、全部看一遍、两边改一条、评论（假 AFFiNE）
-tcms bench affine --real                                      # 同上，连真的 AFFiNE（只对着测试用的 AFFiNE 跑，每次新建一个工作区）
 ```
 
 agent 不直接写条目：`context_propose` 只记下提议，人在审核页或用 `tcms accept` 批准以后才写进上下文仓库。命令行批准时审核的人从 `TCMS_ACTOR` 或 `USER` 读，提交者从 `TCMS_GIT_NAME`、`TCMS_GIT_EMAIL` 读；审核页上提交者是登录的人，邮箱从 `TCMS_GIT_EMAIL` 读。人直接改了上下文仓库以后运行 `tcms reindex`。服务收到通知（或每 30 秒查一次）后自己换上新的检索索引。

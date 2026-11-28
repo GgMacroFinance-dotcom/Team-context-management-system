@@ -9,7 +9,7 @@
 | --- | --- |
 | 真相放在哪里 | 以“git 里的 Markdown”为底（路线 B），拿数据库（路线 A）和 CRDT（路线 C）的长处补它的短处 |
 | 语言 | Rust |
-| 数据库 | 只用 PostgreSQL，不再支持 SQLite。兼容 Supabase，但不整套搬 Supabase。例外：AFFiNE 内核的 `affine-store` 是给断网编辑用的本地文件（和 AFFiNE 桌面端一样用 SQLite），不放 TCMS 的数据，TCMS 本身不依赖它 |
+| 数据库 | 只用 PostgreSQL，不再支持 SQLite。兼容 Supabase，但不整套搬 Supabase |
 | 和 I.P. 的关系 | 智能岗位服务器上，I.P. 和本系统共用同一个 PostgreSQL，各用各的 schema。I.P. 那边的改动在 I.P. 仓库做 |
 | 部署 | 装在打包卖出的智能岗位云服务器上；客户的团队也可以自己改造、换部署方式 |
 | 参考仓库 | `reference/` 里的 AFFiNE、Notion 等只看设计，代码重写 |
@@ -47,7 +47,7 @@
 | 历史、审核、diff、agent 直接读文件 | B | 上下文仓库 |
 | 并发、权限、查询、高频写入 | A | PostgreSQL：提议先进数据库，不是一条提议一个提交；权限用行级安全 |
 | 实时推送变化 | A | PostgreSQL 的 LISTEN/NOTIFY，转成 MCP 的资源更新通知 |
-| 多端实时协作、和 AFFiNE 同步 | C | 以后在边上用 yrs 做 Markdown 和 Yjs 文档的双向桥（第 8 节）；CRDT 不当真相 |
+| 多端实时协作 | C | 以后自己做编辑器时再定（第 8 节）；CRDT 不当真相 |
 
 ## 2. 上下文仓库的格式
 
@@ -173,7 +173,7 @@ Edited-by: 王审核（tok_01JDX4...）
 - **版本**：PostgreSQL 15 及以上，打包服务器上用 17。第一版不要求任何扩展。
 - **和 I.P. 怎么分**（2026-11-22 和 I.P. 改 PostgreSQL 的线程对过）：同一个库 `ip`；本系统用 schema `tcms`、登录角色 `tcms_app`，I.P. 用 schema `ip`、角色 `ip_app`；各自只拥有自己的 schema，对另一边没有任何权限，跨系统只走 MCP，不做跨 schema 的 SQL。打包服务器的 compose 只起一个 `postgres:17` 容器，初始化脚本建两个角色和两个 schema，密码走环境变量。`tcms_app` 没有在库里建 schema 的权限，所以连接时先查 schema 在不在，已经有了就不再 `CREATE SCHEMA`（`IF NOT EXISTS` 也会先查这个权限，2026-11-23 在 Docker 里试部署时发现）。
 - **迁移记录和锁**：`tcms_app` 的 `search_path` 是 `tcms`，sqlx 的迁移记录表落在 `tcms._sqlx_migrations`。sqlx 迁移时的 advisory lock 键按库名算，I.P. 用自己的固定键，避开它。
-- **通知频道**：LISTEN/NOTIFY 的频道是库级的，本系统的频道一律以 `tcms_` 开头（`tcms_changes`；`tcms_proposals`，提议建了、批准了、拒绝了，内容是 schema 名，2026-11-25 加的，和 AFFiNE 跟着同步的一方用它发评论），I.P. 用 `ip_` 开头。
+- **通知频道**：LISTEN/NOTIFY 的频道是库级的，本系统的频道一律以 `tcms_` 开头（`tcms_changes`；`tcms_proposals`，提议建了、批准了、拒绝了，内容是 schema 名，2026-11-25 加的，原来给和 AFFiNE 同步用，2026-11-28 删了同步以后没有人订阅，留着给以后的编辑器），I.P. 用 `ip_` 开头。
 - **表**（`spec.md` 3.4 的四张表改成下面这样，条目本身的历史交给 git）：
 
   | 表 | 内容 |
@@ -184,9 +184,8 @@ Edited-by: 王审核（tok_01JDX4...）
   | `changes` | 全局递增序号、条目 id、范围、版本号、提交、时间 |
   | `tokens` | 令牌 id（`tok_` 加 ULID）、种类（`agent` 或 `reviewer`）、名字、令牌的 SHA-256、岗位（只有 `agent` 有，约束保证）、团队、能声明的项目（`*` 是任何项目）、发的时间、过期时间、吊销时间。两种令牌互不通用：核对 MCP 的令牌只认 `agent`，审核页只认 `reviewer` |
   | `item_uses` | 条目被 agent 用了几次：条目 id、日期（UTC）、岗位、次数，一天一个岗位一行（2026-11-24，迁移 `0006_item_uses.sql`）。找用得多的晋升候选用（第 3 节），只留 90 天 |
-  | `affine_scopes`、`affine_docs`、`affine_items`、`affine_conflicts` | 和 AFFiNE 同步（2026-11-24，迁移 `0007_affine.sql`，`affine-sync.md` 5.1）：接上的范围对应的工作区和文件夹，文件对应的文档和上次同步完的 Yjs 状态，条目对应的标题块和底稿，两边都改了等人处理的。`affine_docs.affine_ts`（2026-11-26，迁移 `0009_affine_doc_ts.sql`，`affine-sync.md` 7.11）记两边都没变时 AFFiNE 说的最后改的时间，全部看一遍时一样的不取。只有 `tcms affine` 用 |
-  | `affine_comments` | 提议在 AFFiNE 里显示成的评论（2026-11-25，迁移 `0008_affine_comments.sql`，`affine-sync.md` 7.6）：提议 id、工作区、文档、文件、评论 id、关了没有、人在 AFFiNE 里的回复。提议删掉时跟着删 |
-  | `audit` | 谁在什么时候做了什么（提议、批准、拒绝、令牌增删）。第 3 步记发令牌和吊销，第 4 步加提议、接受、拒绝，第 5 步加人在审核页改单条（`item.edit`），和 AFFiNE 同步时加 `affine.link`、`affine.sync`，审核页（和 `tcms affine resolve`）处理等人处理的加 `affine.resolve`、接着做加 `affine.resume` |
+  | `affine_*`（已删） | 和 AFFiNE 同步用的五张表（迁移 `0007` 到 `0009`，2026-11-24 到 11-26），2026-11-28 不再接 AFFiNE，迁移 `0010_drop_affine.sql` 删掉。前三个迁移留着，已经跑过的库按顺序接着跑 |
+  | `audit` | 谁在什么时候做了什么（提议、批准、拒绝、令牌增删）。第 3 步记发令牌和吊销，第 4 步加提议、接受、拒绝，第 5 步加人在审核页改单条（`item.edit`）。和 AFFiNE 同步时记过的 `affine.*`（2026-11-24 到 11-28）留在已有的库里，不再新记 |
 
 - **行级安全**（2026-11-24 做了，迁移 `0005_row_security.sql`）：agent 经 MCP 查数据库的读（`context_read` 读现在这一版和旧版本，`context_changes` 查变更）都在一个只读、可重复读的事务里，开头用 `set_config(..., true)` 写上令牌能看的范围：`tcms.scopes` 是数组写法（比如 `{org,team:research,role:macro,project:q4}`），`tcms.all_projects` 是 `on` 或 `off`（令牌的项目是 `*` 时为 `on`）。只在这个事务里有效，连接放回池子以后不带到下一次。`items`、`item_versions`（按快照里那个版本当时的范围）、`changes` 上各有一条策略 `reach`，调函数 `visible_scope(scope)`：写了 `tcms.scopes` 就只放行这些范围（空数组什么都看不到），没写就不拦。没写的是服务自己的读写：建索引、取条目建检索索引、审核页、命令行，这些要看全部。
   - 是兜底：服务本身照样过滤。`context_changes` 的 SQL 里带范围条件；`context_read` 在 Rust 里再查一遍现在这一版和要的那个版本的范围，两个都要看得到（现在看不到的条目，旧版本当时看得到也不给）。`context_changes` 的 cursor 在写上范围之前取，是全部变更里最大的序号，和账号受不受行级安全管无关；变更带的标题是条目现在的标题，条目现在的范围看不到时不带。
@@ -221,19 +220,18 @@ Edited-by: 王审核（tok_01JDX4...）
   - 工具出错（参数不对、`role` 和令牌不一致等）回 `isError` 和一句话，协议层的错只用于令牌不认、工具名不认识。
 - 审核页（`crates/tcms-review`，第 5 步）：和 `/mcp` 在同一个 axum 服务里（`--stdio` 时没有）。
   - `/review` 是一个静态页面，`app.js`、`app.css` 编进二进制（`include_str!`），不用构建前端，不加载外部资源；`/` 跳到 `/review`。
-  - 页面调 `/api/*` 的 JSON 接口（`api.rs`）：`me`、`proposals`、`proposals/{id}`（含差异、相近的条目现在的正文、默认写进的文件）、`proposals/{id}/accept`、`proposals/{id}/reject`、`due`、`items`、`items/{id}`、`items/{id}/edit`、`items/{id}/promote`（晋升，做成一条提议）、`promotions`（系统找的晋升候选：`candidates` 是相近的，最多 50 组；`used` 是用得多的，最多 50 条，带 `uses`、`days`、`roles`；哪一条已经有晋升提议在等审核时带上提议 id；还带 `use_window_days`、`min_uses`、`min_use_days` 这几个门槛）、`remote`（和远端同步的情况，下面）、`affine`（和 AFFiNE 同步的情况、等人处理的条目带两边各和底稿的差异）、`affine/conflicts/{id}/resolve`（留 git 的、留 AFFiNE 的、改出合并后的）、`affine/docs/resume`（停着的文档接着做，要服务在跟着同步）。`items/{id}` 带上 `promote_to`（这一条能提到哪些范围），`proposals/{id}` 带上 `promotion`（换了范围的取代：从哪里到哪里）。每个请求带 `Authorization: Bearer <审核的人的令牌>`，每次都查库核对（吊销马上生效）。I.P. 控制台以后也可以调这些接口。
+  - 页面调 `/api/*` 的 JSON 接口（`api.rs`）：`me`、`proposals`、`proposals/{id}`（含差异、相近的条目现在的正文、默认写进的文件）、`proposals/{id}/accept`、`proposals/{id}/reject`、`due`、`items`、`items/{id}`、`items/{id}/edit`、`items/{id}/promote`（晋升，做成一条提议）、`promotions`（系统找的晋升候选：`candidates` 是相近的，最多 50 组；`used` 是用得多的，最多 50 条，带 `uses`、`days`、`roles`；哪一条已经有晋升提议在等审核时带上提议 id；还带 `use_window_days`、`min_uses`、`min_use_days` 这几个门槛）、`remote`（和远端同步的情况，下面）。`items/{id}` 带上 `promote_to`（这一条能提到哪些范围），`proposals/{id}` 带上 `promotion`（换了范围的取代：从哪里到哪里）。每个请求带 `Authorization: Bearer <审核的人的令牌>`，每次都查库核对（吊销马上生效）。I.P. 控制台以后也可以调这些接口。
   - 令牌存在浏览器的 sessionStorage 里（关掉标签页就没了），每次请求放在请求头里，不用 cookie，所以没有跨站请求伪造的问题。页面只用 `textContent` 和建元素写内容，不拼 HTML。
   - 响应头：`Content-Security-Policy`（`default-src 'none'`，脚本、样式、请求只许同源，`frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。和 `/mcp` 一样只接受 `Host` 是本机或 `--allowed-host` 写了的请求。
   - 出错时回 `{"error": 一句话, "code": ..., "current": 现在的版本号（版本落后时）}`：没找到 404，不是待审核、版本落后、目标没了、仓库正忙（HEAD 变了或工作区不干净）409，参数不对 400。
   - 和远端同步的情况：写入线程每次和远端打交道（定时同步、推送后同步、批准、改单条）以后，把结果记在内存里（`RemoteStatus`：远端、同步间隔、配没配推送通知、最近一次收到推送通知的时间、最近一次的时间和拉推结果、最近一次没出错的时间、合并不了时的说明；服务重启以后从头记）。`GET /api/remote` 返回它和服务器现在的时间（`now_ms`，网页拿它算“几分钟前”，不受浏览器时钟的影响）。页面登录以后、每 30 秒、每次批准或保存以后取一次，在顶上显示一行；没配远端时不显示。合并不了的说明从批准、改单条回的错误或同步结果里取，下次拉成功了就清掉。
-  - 和 AFFiNE 同步（`affine.rs`，2026-11-25）：`tcms serve` 设了 `TCMS_AFFINE_WORKSPACE` 时，跟着同步的一方和审核页共用一个 `FollowLink`（`crates/tcms-affine/src/follow.rs`：一把锁里的连接状态、上次同步、出的错，一个排着的队和一个 `Notify`）。审核页从它读现在怎么样了；处理完一条往队里放那篇文档的 id、接着做放文件路径，叫醒跟着同步的一方，它在主循环里马上同步那几篇。审核页的请求不等同步做完。
   - 提交者是审核的人的名字，邮箱从 `TCMS_GIT_EMAIL` 读（没设时 `tcms@localhost`）；上下文仓库从 `--repo` 或 `TCMS_REPO` 读，打不开时启动时提醒，页面能看，写会失败。
 - 鉴权：Bearer 令牌（`tcms_` 加 64 位十六进制，32 字节随机数），库里只存 SHA-256。令牌绑定身份（岗位、团队、能声明的项目），身份决定范围（`spec.md` 6.1）。令牌用 `tcms token add|list|revoke` 管，发和吊销记进 `audit`。
 
 **在智能岗位服务器上**
 
 - 一个 PostgreSQL（和 I.P. 共用，见第 5 节），`tcms` 作为 systemd 服务，上下文仓库在 `/var/lib/tcms/context`，可以配一个客户自己的远端（GitHub、Gitea 等）。
-- 服务配置 `tcms.yaml`：`database_url`、上下文仓库路径、远端、监听地址、预算默认值。密钥只从环境变量读。现在还没有这个文件，用命令行参数和环境变量（`TCMS_DATABASE_URL`、`TCMS_SCHEMA`、`TCMS_REPO`、`TCMS_LISTEN`、`TCMS_ALLOWED_HOSTS`、`TCMS_TOKEN`、`TCMS_GIT_EMAIL`，远端的 `TCMS_REMOTE`、`TCMS_REMOTE_BRANCH`、`TCMS_GIT_TOKEN`、`TCMS_GIT_USERNAME`、`TCMS_SYNC_SECS`、`TCMS_WEBHOOK_SECRET`，和 AFFiNE 同步的 `TCMS_AFFINE_URL`、`TCMS_AFFINE_EMAIL`、`TCMS_AFFINE_PASSWORD`、`TCMS_AFFINE_WORKSPACE`、`TCMS_AFFINE_CA`，审核页对外的地址 `TCMS_PUBLIC_URL`（写进 AFFiNE 评论里的链接））。
+- 服务配置 `tcms.yaml`：`database_url`、上下文仓库路径、远端、监听地址、预算默认值。密钥只从环境变量读。现在还没有这个文件，用命令行参数和环境变量（`TCMS_DATABASE_URL`、`TCMS_SCHEMA`、`TCMS_REPO`、`TCMS_LISTEN`、`TCMS_ALLOWED_HOSTS`、`TCMS_TOKEN`、`TCMS_GIT_EMAIL`，远端的 `TCMS_REMOTE`、`TCMS_REMOTE_BRANCH`、`TCMS_GIT_TOKEN`、`TCMS_GIT_USERNAME`、`TCMS_SYNC_SECS`、`TCMS_WEBHOOK_SECRET`）。
 
 **客户自己改造部署**
 
@@ -242,9 +240,9 @@ Edited-by: 王审核（tok_01JDX4...）
 - 用容器跑：仓库根目录的 `Dockerfile`，单独部署用 `deploy/docker-compose.yml`（PostgreSQL 加 tcms），和 I.P. 一起部署用 I.P. 仓库 compose 里的 `tcms` 服务。见 `docs/deploy-docker.md`。
 - 不接 MCP 的 agent：直接读上下文仓库的文件。
 
-## 8. 以后和 AFFiNE 同步
+## 8. 以后自己做编辑器
 
-方案见 [`affine-sync.md`](affine-sync.md)（2026-11-24，维护者按推荐定了第 8 节）：一个 Markdown 文件对应 AFFiNE 里的一篇文档，一条对应一个二级标题块，用 yrs 读写（`crates/affine-doc`，第一步 A1 2026-11-24 已做，同一天从 `crates/tcms-affine` 搬过去）；连 AFFiNE 的登录、同步协议、GraphQL 在 `crates/affine-sync-client`（第二步 A2 2026-11-24 已做，不用 TCMS 自己的类型；同一天从 `tcms-affine-client` 改名搬进 AFFiNE 内核）；接上和同步一次在 `crates/tcms-affine`（第三步的前一半 A3a 2026-11-24 已做：三方比较、`tcms affine` 命令，对应关系和底稿存在 PostgreSQL 的 `affine_scopes`、`affine_docs`、`affine_items`、`affine_conflicts` 四张表里，迁移 `0007_affine.sql`；后一半 A3b 2026-11-25 做了：`tcms serve` 里一直跟着同步，两边都没变的不拿提交队列的锁，见 `affine-sync.md` 7.4）；审核页里的“和 AFFiNE 同步”（A4a，2026-11-25，`affine-sync.md` 7.5）；agent 的提议在 AFFiNE 里显示成评论（A4b，2026-11-25，`affine-sync.md` 7.6，`crates/tcms-affine/src/comments.rs`）；人在 AFFiNE 里改，由同步程序变成提交。CRDT 只在这座桥上用，真相还是 git。
+2026-11-28 维护者定不再接 AFFiNE，自己做人用的编辑器（`spec.md` 第 8 节），方案另写。之前和 AFFiNE 同步的 crate（`tcms-affine`、`affine-sync-client`）、AFFiNE 文档内核（`affine-doc`、`affine-store`）、它们的命令、基准和审核页里的那一页都删了，要看 git 历史（TCMS #21 到 #48）。
 
 ## 9. 依赖
 
@@ -269,13 +267,8 @@ Edited-by: 王审核（tok_01JDX4...）
 | 命令行 | clap 4 | MIT 或 Apache-2.0 |
 | 内存分配器 | tikv-jemallocator 0.7（带着 jemalloc 5.3 的源码，构建时用 C 编译器和 make 编；开后台线程；MSVC 上不用，用系统自带的） | MIT 或 Apache-2.0；jemalloc 本身是 BSD-2-Clause |
 | 测试审核页的接口（只在测试里） | tower 0.5（util）、http-body-util 0.1 | MIT |
-| 和 AFFiNE 同步：Yjs 文档 | yrs 0.28（不开默认特性；客户端 id 用默认的 53 位，AFFiNE 0.27.5 网页版的客户端 id 超过 32 位，不能开 `small-client`） | MIT |
-| 和 AFFiNE 的连接（`crates/affine-sync-client`）：WebSocket 和自己写的 socket.io 那一层 | tokio-tungstenite 0.29（不开默认特性，只要握手；带进来 tungstenite） | MIT（tungstenite 是 MIT 或 Apache-2.0） |
-| 和 AFFiNE 的连接：TLS、HTTP | tokio-rustls 0.26（ring，不用 aws-lc-rs）、webpki-roots 1、rustls-pki-types 1；hyper 1（只开客户端、http1）、hyper-util、http-body-util；base64 0.22 | MIT 或 Apache-2.0；webpki-roots 是 CDLA-Permissive-2.0 |
-| AFFiNE 导出包（`.bs.zip`）的读写（`affine-doc`） | zip 9（不开默认特性，只开 `deflate-flate2-zlib-rs`：不要 zopfli、加密和别的压缩算法；带进来 flate2、zlib-rs、typed-path） | MIT（flate2、typed-path 是 MIT 或 Apache-2.0，zlib-rs 是 Zlib） |
-| AFFiNE 文档的本地存储（`affine-store`） | rusqlite 0.43（开 `bundled`：自带 SQLite 源码编，用的 libsqlite3-sys 0.40 和 sqlx 锁的是同一个；带进来 hashlink、fallible-iterator、fallible-streaming-iterator，WASM 上才用的 sqlite-wasm-rs、rsqlite-vfs） | MIT（SQLite 本身是公有领域） |
 
-第 2 步之后 `Cargo.lock` 里 383 个 crate（tantivy 带进来 74 个），第 3 步之后 430 个（rmcp、axum 和它们的依赖，加上测试用的 MCP 客户端带进来的 reqwest），第 4 步之后 432 个（多了 similar 和 tcms-write；regex 之前就在），第 5 步之后 436 个（axum 的 json、query 特性带进来 serde_path_to_error、serde_urlencoded、ryu，加上 tcms-review；tower、http-body-util 之前就在），换成 jemalloc 以后 438 个（多了 tikv-jemallocator、tikv-jemalloc-sys；cc、libc 之前就在），和 AFFiNE 同步第一步 A1 以后 443 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，加上 tcms-affine），把 A1 搬进 affine-doc 以后 444 个（只多了 affine-doc 自己），A2 以后 454 个（多了 tokio-tungstenite、tungstenite 和它带进来的 sha1、digest、block-buffer、crypto-common、cpufeatures（0.2）、data-encoding，tokio-rustls，加上 tcms-affine-client，后来改名 affine-sync-client，个数不变），K2 的导出包以后 461 个（多了 zip 和它带进来的 flate2、typed-path、constant_time_eq、nix、cfg_aliases、zeroize_derive），A3a、A3b 没有新的依赖，还是 461 个（A3b 给 tcms-affine 加了 tokio，之前就在），K4 的本地存储以后 468 个（多了 rusqlite、hashlink、fallible-iterator、fallible-streaming-iterator、sqlite-wasm-rs、rsqlite-vfs，加上 affine-store；libsqlite3-sys 之前就在），A4a 没有新的依赖（让 tcms-review 用上 tcms-affine），都可以按 MIT、Apache-2.0、BSD、ISC、Zlib、Unicode 这类宽松许可用。有几个是多选一、选项里带别的许可：htmlescape（Apache-2.0 / MIT / MPL-2.0）、constant_time_eq（CC0-1.0 / MIT-0 / Apache-2.0）、ryu（Apache-2.0 / BSL-1.0）、r-efi（两个版本，MIT / Apache-2.0 / LGPL-2.1），都按 MIT 或 Apache-2.0 用（ryu 按 Apache-2.0）；matchit（axum 的路由）是 MIT 加 BSD-3-Clause，两个都是宽松许可；webpki-roots 是 CDLA-Permissive-2.0（证书数据的宽松许可，第 1 步就有）。
+第 2 步之后 `Cargo.lock` 里 383 个 crate（tantivy 带进来 74 个），第 3 步之后 430 个（rmcp、axum 和它们的依赖，加上测试用的 MCP 客户端带进来的 reqwest），第 4 步之后 432 个（多了 similar 和 tcms-write；regex 之前就在），第 5 步之后 436 个（axum 的 json、query 特性带进来 serde_path_to_error、serde_urlencoded、ryu，加上 tcms-review；tower、http-body-util 之前就在），换成 jemalloc 以后 438 个（多了 tikv-jemallocator、tikv-jemalloc-sys；cc、libc 之前就在），和 AFFiNE 同步第一步 A1 以后 443 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，加上 tcms-affine），把 A1 搬进 affine-doc 以后 444 个（只多了 affine-doc 自己），A2 以后 454 个（多了 tokio-tungstenite、tungstenite 和它带进来的 sha1、digest、block-buffer、crypto-common、cpufeatures（0.2）、data-encoding，tokio-rustls，加上 tcms-affine-client，后来改名 affine-sync-client，个数不变），K2 的导出包以后 461 个（多了 zip 和它带进来的 flate2、typed-path、constant_time_eq、nix、cfg_aliases、zeroize_derive），A3a、A3b 没有新的依赖，还是 461 个（A3b 给 tcms-affine 加了 tokio，之前就在），K4 的本地存储以后 468 个（多了 rusqlite、hashlink、fallible-iterator、fallible-streaming-iterator、sqlite-wasm-rs、rsqlite-vfs，加上 affine-store；libsqlite3-sys 之前就在），A4a 没有新的依赖（让 tcms-review 用上 tcms-affine），2026-11-28 删掉 AFFiNE 相关的以后回到 438 个，都可以按 MIT、Apache-2.0、BSD、ISC、Zlib、Unicode 这类宽松许可用。有几个是多选一、选项里带别的许可：htmlescape（Apache-2.0 / MIT / MPL-2.0）、constant_time_eq（CC0-1.0 / MIT-0 / Apache-2.0）、ryu（Apache-2.0 / BSL-1.0）、r-efi（两个版本，MIT / Apache-2.0 / LGPL-2.1），都按 MIT 或 Apache-2.0 用（ryu 按 Apache-2.0）；matchit（axum 的路由）是 MIT 加 BSD-3-Clause，两个都是宽松许可；webpki-roots 是 CDLA-Permissive-2.0（证书数据的宽松许可，第 1 步就有）。
 
 ## 10. 基准
 
@@ -305,19 +298,8 @@ Edited-by: 王审核（tok_01JDX4...）
 | 服务处理过请求以后的物理内存（1 万条，刚处理完） | 不设 | 约 74 到 77 MB（jemalloc 还没把放掉的内存还给系统；原来用 glibc 时约 55 到 63 MB） |
 | 换过 5 次索引以后的物理内存（1 万条，刚换完） | < 160 MB | 约 97 到 106 MB（同上；原来用 glibc 时约 73 到 96 MB，改成专门线程之前约 220 MB，还在涨） |
 | 空闲时内存（1 万条，换过 5 次索引以后不发请求，等 20 秒以上、稳下来） | < 50 MB | 约 40 到 41 MB（原来用 glibc 时约 86 MB，等多久都不降）；1000 条约 27 MB（glibc 约 43 MB） |
-| AFFiNE 内核：读一篇 1 千个块的文档（整篇更新放进新 Doc、读成块、写成 Markdown） | p95 < 25 毫秒 | 中位数 4 到 6 毫秒，p95 5.6 到 9.6 毫秒（2026-11-25） |
-| AFFiNE 内核：合并 1 万条打字的小更新（`affine-store` 的 `merge_updates`） | p95 < 50 毫秒 | 中位数 5.4 到 6.9 毫秒，p95 5.5 到 14 毫秒；yrs 的 `merge_updates_v1` 约 500 到 670 毫秒 |
-| AFFiNE 内核：1 万条更新一条一条写进本地 SQLite 库 | 一共 < 3 秒 | 0.5 到 0.7 秒（每条约 50 到 70 微秒） |
-| AFFiNE 内核：写进去以后第一次读（合成快照、写回、删掉合进去的） | < 100 毫秒 | 21 到 27 毫秒；再读约 0.1 毫秒 |
-| AFFiNE 内核：导出 100 篇、每篇 100 个块成 `.bs.zip` | p95 < 500 毫秒 | 中位数 92 到 126 毫秒，p95 128 到 160 毫秒；整篇导出成 Markdown 约 70 毫秒 |
-| 和 AFFiNE 同步：第一次接上 1 千条（50 篇文档，假 AFFiNE） | < 2 秒（条数不同时按比例换算） | 0.28 到 0.30 秒（2026-11-25；1 万条 2.9 到 3.3 秒） |
-| 和 AFFiNE 同步：全部看一遍、两边都没变（1 千条） | p95 < 200 毫秒（同上换算）；接上以后第一次也用它 | 只取 AFFiNE 里变了的（2026-11-26，`affine-sync.md` 7.11）：中位数 1.2 到 1.7 毫秒，p95 1.9 到 2.9 毫秒；接上以后第一次每篇都取，21 到 28 毫秒（1 万条中位数 7.2 到 7.6 毫秒，第一次 445 到 529 毫秒） |
-| 和 AFFiNE 同步：跟着同步时 AFFiNE 里改一条，从收到广播到 git 里提交完（不算等人停手的 10 秒） | p95 < 250 毫秒（不随条数换算） | 中位数 14 到 16 毫秒，p95 20 到 28 毫秒，有一遍 97 毫秒（1 万条中位数 45 到 52 毫秒，p95 56 到 66 毫秒） |
-| 和 AFFiNE 同步：跟着同步时 git 里改一条，从提交、更新索引到写进 AFFiNE | p95 < 250 毫秒（不随条数换算） | 中位数 15 到 17 毫秒，p95 17 到 28 毫秒（1 万条中位数 46 到 54 毫秒，p95 59 到 68 毫秒） |
-| 和 AFFiNE 同步：看一遍提议显示成的评论（100 条都发过，只取回复） | p95 < 100 毫秒（不随条数换算） | 中位数 16 到 21 毫秒，p95 17 到 22 毫秒；第一次给 100 条发评论 38 到 52 毫秒（1 万条中位数 18 到 20 毫秒） |
-| 和 AFFiNE 同步：跟着同步、空闲以后比开始之前多用的物理内存 | < 20 MB | -4 到 -2 MB（1 万条 4 到 6 MB） |
 
-`tcms bench index [--items N] [--check]` 量索引这几项，`tcms bench read [--items N] [--requests N] [--budget N] [--check]` 量读的这几项（含找一次晋升候选），`tcms bench serve [--items N] [--requests N] [--budget N] [--check]` 起一个真的 `tcms serve --stdio` 子进程、用 MCP 客户端量服务这几项（提议量完一条马上拒掉，免得撞上每个令牌 20 条的上限；最后留 10 条量批准），CI 里都带 `--check` 跑。`tcms bench affine-doc [--check]` 量 AFFiNE 内核（`docs/affine-kernel-rust.md` 的 K5）那几项，不要数据库，CI 里也带 `--check` 跑。`tcms bench affine [--items N] [--edits N] [--check]` 量和 AFFiNE 同步那几项（`docs/affine-sync.md` 7.7）：AFFiNE 换成同一个进程里的假 AFFiNE，PostgreSQL 和 git 是真的，量不到连真 AFFiNE 的网络往返；门槛按 1 千条定，CI 里带 `--check` 跑 1 千条和 1 万条两遍（1 万条时改一条、看一遍评论的门槛不换算，防着又变成每次取全部，见 `docs/affine-sync.md` 7.8）。加 `--real` 时连真的 AFFiNE（`TCMS_AFFINE_URL` 那几个环境变量，每跑一次新建一个工作区），不比门槛，CI 里不跑；对着本机 Docker 里的 AFFiNE 量的数在 `docs/affine-sync.md` 7.9。`bench read` 造的条目内容有变化（1500 个中文两字词和 40 个英文词，常见词出现得多，每条 30 到 160 个词，约千分之三是规则、千分之二标了常驻），随机数种子固定。
+`tcms bench index [--items N] [--check]` 量索引这几项，`tcms bench read [--items N] [--requests N] [--budget N] [--check]` 量读的这几项（含找一次晋升候选），`tcms bench serve [--items N] [--requests N] [--budget N] [--check]` 起一个真的 `tcms serve --stdio` 子进程、用 MCP 客户端量服务这几项（提议量完一条马上拒掉，免得撞上每个令牌 20 条的上限；最后留 10 条量批准），CI 里都带 `--check` 跑。`bench read` 造的条目内容有变化（1500 个中文两字词和 40 个英文词，常见词出现得多，每条 30 到 160 个词，约千分之三是规则、千分之二标了常驻），随机数种子固定。
 
 加行级安全时（2026-11-24）用普通账号和超级用户各跑了一遍 `bench index`、`bench read`、`bench serve`，别的几项差别都在每次跑的波动以内（比如从头重建 1 万条 266 和 299 毫秒、取出 1 万条 75 和 69 毫秒）。CI 里的账号是超级用户，量不到行级安全的开销。
 

@@ -329,7 +329,7 @@ impl CommitLock {
     }
 }
 
-/// 告诉和 AFFiNE 同步的一方提议变了（随事务提交才发出去）。内容是 schema 的名字，同一个库里别的 schema 的不用管。
+/// 告诉订阅的一方提议变了（随事务提交才发出去）。内容是 schema 的名字，同一个库里别的 schema 的不用管。
 async fn notify_proposals(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("SELECT pg_notify($1, current_schema())")
         .bind(crate::PROPOSALS_CHANNEL)
