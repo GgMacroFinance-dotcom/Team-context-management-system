@@ -30,6 +30,42 @@ printf 'teams:\n  research:\n    roles: [macro]\n' > teams.yaml
 printf '## 数字要有来源\n<!-- ctx id=ctx_01JDX4M6Q8AAAAAAAAAAAAAAAA kind=rule -->\n所有数字注明来源。\n' > org/规矩.md
 printf '# 数据源\n\n## 宏观数据从哪里取\n<!-- ctx id=ctx_01JDX4M6Q8CCCCCCCCCCCCCCCC kind=fact tags="数据, 口径" -->\nCPI 用国家统计局的数。\n\n## PMI 的口径\n<!-- ctx id=ctx_01JDX4M6Q8BBBBBBBBBBBBBBBB kind=fact review_by=2026-10-01 owner=alice -->\nPMI 指官方制造业 PMI。\n' > role-macro/数据源.md
 printf '## 周报用表格\n<!-- ctx id=ctx_01JDX4M6Q8DDDDDDDDDDDDDDDD kind=procedure review_by=2026-11-01 -->\n周报用表格，日期写全。\n' > team-research/周报.md
+# 编辑器按块显示用的：几种块都有，最后一条有表格（编辑器第一版表示不了，显示原文）。
+cat > role-macro/口径.md <<'MD'
+## 同比怎么算
+<!-- ctx id=ctx_01JDX4M6Q8EEEEEEEEEEEEEEEE kind=rule -->
+同比按**上年同月**算，*不用*环比折算。
+
+### 例外
+
+- 春节月份看 1、2 月合计
+- 有调整的序列用调整后的
+  - 写明是哪一版
+
+> 来源：国家统计局《统计指标解释》
+
+## 周报前要做的
+<!-- ctx id=ctx_01JDX4M6Q8FFFFFFFFFFFFFFFF kind=procedure -->
+1. 核对统计局的数
+2. 跑一遍 `ip data pull`
+
+- [x] 写进周报
+- [ ] 发给组里
+
+```sql
+select period, value from cpi order by period desc limit 3;
+```
+
+---
+
+见[统计局的说明](https://www.stats.gov.cn)。
+
+## 常用指标
+<!-- ctx id=ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG kind=reference -->
+| 指标 | 发布日 |
+| --- | --- |
+| CPI | 每月 9 日 |
+MD
 git add -A
 git commit -qm init
 cd "$DIR"

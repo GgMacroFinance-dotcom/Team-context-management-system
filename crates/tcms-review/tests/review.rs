@@ -1317,3 +1317,122 @@ async fn promotion_candidates_page() {
 
     f.store.drop_schema().await.unwrap();
 }
+
+/// 网址里的路径：每段照 `encodeURIComponent` 编码（网页就是这么发的）。
+fn url_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            seg.bytes()
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                        (b as char).to_string()
+                    }
+                    _ => format!("%{b:02X}"),
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[tokio::test]
+async fn whole_file_for_editor() {
+    let Some(f) = fixture().await else { return };
+
+    // 编辑器的 JS 和许可声明编在程序里，不用登录就能取（和 app.js 一样）。
+    let r = send(&f.app, "GET", "/review/editor/editor.js", None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    assert!(String::from_utf8_lossy(&r.body).contains("tcmsEditor"));
+    let r = send(&f.app, "GET", "/review/editor/LICENSES.txt", None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&r.body).contains("prosemirror-model"));
+
+    // 整个文件：原文、每条的位置和版本号。
+    let d = get(
+        &f,
+        &format!("/api/files/{}", url_path("role-macro/日历.md")),
+    )
+    .await;
+    assert_eq!(d["path"], "role-macro/日历.md");
+    assert_eq!(d["scope"], "role:macro");
+    assert_eq!(
+        d["commit"],
+        f.live.current().corpus().commit.clone().unwrap()
+    );
+    assert!(d["text"].as_str().unwrap().contains("## 旧的发布日历"));
+    let items = d["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{d}");
+    assert_eq!(items[0]["id"], OLD);
+    assert_eq!(items[0]["revision"], 1);
+    assert_eq!(items[0]["title"], "旧的发布日历");
+    assert_eq!(items[0]["body"], "2019 年的。");
+    assert_eq!(items[0]["owner"], "alice");
+    assert_eq!(items[0]["span"], json!([0, 4]));
+    assert_eq!(items[1]["id"], LATER);
+    assert_eq!(items[1]["review_by"], "2999-01-01");
+
+    // 改了一条以后，版本号跟着变。
+    let r = post(
+        &f,
+        &format!("/api/items/{OLD}/edit"),
+        json!({"base_revision": 1, "body": "2019 年的，作废了。"}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    // 服务里是跟着数据库的通知换索引；测试里手动换一次。文件和版本号都取自同一个提交，不会一新一旧。
+    f.live.refresh().await.unwrap();
+    let d = get(
+        &f,
+        &format!("/api/files/{}", url_path("role-macro/日历.md")),
+    )
+    .await;
+    assert_eq!(d["items"][0]["revision"], 2, "{d}");
+    assert_eq!(d["items"][0]["body"], "2019 年的，作废了。");
+    assert_eq!(d["items"][1]["revision"], 1);
+
+    // 不是条目文件、没有的文件、没登录。
+    for bad in [
+        "teams.yaml",
+        "role-macro/../org/规矩.md",
+        "role-macro/a.txt",
+    ] {
+        let r = send(
+            &f.app,
+            "GET",
+            &format!("/api/files/{}", url_path(bad)),
+            Some(&f.reviewer),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let r = send(
+        &f.app,
+        "GET",
+        &format!("/api/files/{}", url_path("org/没有.md")),
+        Some(&f.reviewer),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = send(
+        &f.app,
+        "GET",
+        &format!("/api/files/{}", url_path("role-macro/日历.md")),
+        Some(&f.agent_secret),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}

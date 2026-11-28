@@ -5,6 +5,8 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "build": "node build.ts",
+    "check-build": "node build.ts --check",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit",
     "bench": "node bench/markdown.ts"
@@ -12,10 +14,13 @@
   "dependencies": {
     "markdown-it": "15.0.3",
     "prosemirror-markdown": "1.14.0",
-    "prosemirror-model": "1.25.13"
+    "prosemirror-model": "1.25.13",
+    "prosemirror-state": "1.4.4",
+    "prosemirror-view": "1.42.9"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
+    "esbuild": "0.28.2",
     "typescript": "7.0.2"
   }
 }

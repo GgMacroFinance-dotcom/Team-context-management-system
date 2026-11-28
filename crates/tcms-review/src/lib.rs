@@ -1,6 +1,7 @@
 //! 审核页（`docs/spec.md` 6.4，`docs/architecture.md` 第 7 节）：和 `/mcp` 放在同一个 HTTP 服务里。
 //!
-//! - `/review`：一个网页（HTML、JS、CSS 都编进程序里，不用另外构建）。
+//! - `/review`：一个网页（HTML、JS、CSS 都编进程序里，不用另外构建）。编辑器的 JS 是 `web/editor` 打包好、
+//!   提交进 `assets/editor/` 的（`docs/editor.md` 第 4 节），也编进程序里，打开整个文件时才加载。
 //! - `/api/...`：网页用的 JSON 接口，每个请求带 `Authorization: Bearer <审核的人的令牌>`。agent 的令牌在这里不认，
 //!   审核的人的令牌在 `/mcp` 也不认，agent 批准不了自己的提议。
 //! - 批准、改单条要写 git：放在一个专门的线程里排队做（[`Writer`]），和命令行的 `tcms accept` 排在同一个提交队列里。
@@ -52,6 +53,8 @@ struct AppState {
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const APP_JS: &str = include_str!("../assets/app.js");
 const APP_CSS: &str = include_str!("../assets/app.css");
+const EDITOR_JS: &str = include_str!("../assets/editor/editor.js");
+const EDITOR_LICENSES: &str = include_str!("../assets/editor/LICENSES.txt");
 
 /// 网页只从本服务取脚本、样式和数据；不许嵌进别的页面（以后 I.P. 控制台要嵌时再放开）。
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
@@ -79,6 +82,7 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         .route("/api/items/{id}", get(api::item))
         .route("/api/items/{id}/edit", post(api::edit))
         .route("/api/items/{id}/promote", post(api::promote))
+        .route("/api/files/{*path}", get(api::file))
         .route("/api/promotions", get(api::promotions))
         .route("/api/remote", get(api::remote))
         .route_layer(middleware::from_fn_with_state(
@@ -99,6 +103,14 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         .route(
             "/review/app.css",
             get(|| async { asset(APP_CSS, "text/css; charset=utf-8") }),
+        )
+        .route(
+            "/review/editor/editor.js",
+            get(|| async { asset(EDITOR_JS, "text/javascript; charset=utf-8") }),
+        )
+        .route(
+            "/review/editor/LICENSES.txt",
+            get(|| async { asset(EDITOR_LICENSES, "text/plain; charset=utf-8") }),
         );
     let hosts = Arc::new(allowed_hosts(&options.allowed_hosts));
     pages
