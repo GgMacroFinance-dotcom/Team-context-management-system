@@ -1,6 +1,6 @@
 # 自己做编辑器（方案草案）
 
-> 2026-11-28 写，草案。维护者 2026-11-28 定：不再接 AFFiNE（TCMS #49 删掉了同步、AFFiNE 文档内核和乙的方案），参考 AFFiNE、BlockSuite 的开源设计，自己做人用的编辑器。
+> 2026-11-28 写。维护者 2026-11-28 在卡片上选了“都按推荐定”，第 7 节 4 件事已定。维护者 2026-11-28 定：不再接 AFFiNE（TCMS #49 删掉了同步、AFFiNE 文档内核和乙的方案），参考 AFFiNE、BlockSuite 的开源设计，自己做人用的编辑器。
 > 这次看了 `reference/blocksuite`（MPL-2.0，`5cb5cb6`）的结构：`packages/framework/store`（块模型、Yjs、快照）、`packages/framework/std`（行内编辑器、选区、命令、事件、剪贴板）、`packages/affine/blocks`（段落、列表、代码、表格、图片等 20 来种块）、`packages/affine/model`。只看设计，没有复制代码。
 
 ## 1. 结论先说
@@ -63,9 +63,11 @@
 - ProseMirror、markdown-it、esbuild、（E5 的）Yjs、y-prosemirror、yrs：都是 MIT。打包进 JS 时带上它们的许可声明。
 - BlockSuite 是 MPL-2.0、AFFiNE 前端是 MIT：只看设计，不复制代码（`CLAUDE.md` 第 5 条）。确实要用某段 MIT 代码时照 `reference/README.md` 的规则单独开 PR 放进 `third_party/`。
 
-## 7. 要维护者定的事
+## 7. 定下来的事（2026-11-28，都按推荐）
 
 1. **编辑的核心用什么。** 推荐 ProseMirror。别的选项：Lexical（Meta，MIT，也成熟，和 React 绑得紧一些）；照 BlockSuite 从零写自己的（最自由，但输入法、选区、粘贴要自己啃，第一版至少多 2 到 3 个月）。
 2. **第一版要不要多人同时写。** 推荐先不要（E5 放后面）：一个团队里同一条同时有两个人改的时候少，版本检查已经挡住了互相覆盖。
 3. **放在哪。** 推荐挂在审核页里（同一个服务、同一个令牌）。另一个选项是单独的前端应用，以后 I.P. 的桌面端、手机端也能用，但要另做登录和部署。
 4. **前端要不要引入构建。** 推荐引入（esbuild，打好的结果提交进仓库）。现在审核页是手写的 JS，不用构建；编辑器用 ProseMirror 绕不开打包。
+
+定了：编辑核心用 ProseMirror；第一版不做多人同时写（E5 放后面）；挂在审核页里；前端引入 esbuild，打好的结果提交进仓库。下一步做 E0。
