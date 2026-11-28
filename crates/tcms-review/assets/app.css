@@ -187,3 +187,16 @@ textarea.reason { min-height: 72px; font-family: inherit; font-size: inherit; }
 main > .meta, .item-section .meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 10px; }
 .blocks li > p { margin: 2px 0; }
 .blocks ul, .blocks ol { margin: 6px 0; }
+.blocks .tcms-body.editing {
+  border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; background: var(--panel); min-height: 3em;
+}
+.blocks .tcms-body.editing:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.item-section .actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.item-section .actions:empty { display: none; }
+.compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin: 10px 0; }
+.compare h3 { margin: 0 0 6px; font-size: 14px; }
+.ProseMirror-hideselection *::selection { background: transparent; }
+.ProseMirror-hideselection { caret-color: transparent; }
+li.ProseMirror-selectednode { outline: none; }
+.ProseMirror-selectednode { outline: 2px solid var(--accent); }
+.ProseMirror-gapcursor { display: none; }

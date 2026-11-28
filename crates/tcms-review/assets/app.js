@@ -80,7 +80,7 @@
   // 编辑器显示的块（只读的 ProseMirror），换页时拆掉。
   let views = [];
   const render = (...nodes) => {
-    views.forEach((v) => v.destroy());
+    views.forEach((v) => v && v.destroy());
     views = [];
     main.replaceChildren(...nodes.filter((n) => n));
   };
@@ -530,38 +530,140 @@
     return editorLib;
   }
 
-  async function showFile(path) {
-    const [d, editor] = await Promise.all([api("GET", `/api/files/${path.split("/").map(enc).join("/")}`), loadEditor()]);
-    const sections = [];
-    const shown = [];
-    for (const it of d.items) {
-      const body = h("div", { class: "blocks" });
-      const s = editor.showBody(body, it.body);
-      if (s.ok) shown.push(s);
-      sections.push(h("section", { class: "panel item-section" },
-        h("h2", {}, it.id ? h("a", { href: `#/items/${enc(it.id)}` }, it.title) : it.title),
-        h("div", { class: "meta" },
-          badge(kindWord(it.kind)),
-          h("span", {}, it.id ? `第 ${it.revision ?? "?"} 版` : "还没有 id（tcms assign-ids）"),
-          it.tags.length ? h("span", {}, it.tags.join("、")) : null,
-          it.review_by ? h("span", {}, `复核 ${it.review_by}`) : null),
-        s.ok ? body : [
-          h("div", { class: "note warn" }, `这一条有${s.unsupported.join("、")}，编辑器第一版还表示不了，下面是原文。`),
-          h("pre", { class: "body" }, it.body || "（空）"),
-        ]));
+  // 正在改的那一条（一次只改一条）。有没保存的改动时，关页面前浏览器会问一句。
+  let editing = null;
+  window.addEventListener("beforeunload", (ev) => {
+    if (editing && editing.dirty()) ev.preventDefault();
+  });
+
+  const filePath = (path) => `/api/files/${path.split("/").map(enc).join("/")}`;
+
+  // `expect`：刚保存的那条和它的新版本号。索引跟上新提交要一点时间，没跟上时稍等再取。
+  async function showFile(path, flash, expect) {
+    const editor = await loadEditor();
+    let d = await api("GET", filePath(path));
+    for (let i = 0; expect && i < 20; i++) {
+      const it = d.items.find((x) => x.id === expect.id);
+      if (!it || (it.revision ?? 0) >= expect.revision) break;
+      await new Promise((ok) => setTimeout(ok, 250));
+      d = await api("GET", filePath(path));
     }
+    editing = null;
+    const handles = [];
+    const sections = d.items.map((it, i) => fileSection(d, it, editor, handles, i));
     render(
       h("div", { class: "crumbs" }, h("a", { href: "#/items" }, "← 条目列表")),
       h("h1", { class: "mono" }, d.path),
       h("div", { class: "meta" },
         badge(d.scope),
         h("span", {}, `${d.items.length} 条`),
-        h("span", {}, `提交 ${short(d.commit)}`),
-        h("span", {}, "只读（编辑在下一步做）")),
+        h("span", {}, `提交 ${short(d.commit)}`)),
+      flash ? h("div", { class: "note ok", role: "status" }, flash) : null,
       d.warnings.length ? h("div", { class: "note warn" }, d.warnings.map((w) => h("div", {}, `${w.line ? `第 ${w.line} 行：` : ""}${w.message}`))) : null,
       sections.length ? h("div", {}, sections) : h("div", { class: "panel empty" }, "这个文件里没有条目。"));
-    views = shown;
+    views = handles;
   }
+
+  // 文件里的一条：平时只读显示；点“改这一条”换成编辑器，保存走 /api/items/{id}/edit，带上打开时的版本号。
+  function fileSection(d, it, editor, handles, i) {
+    const body = h("div", { class: "blocks" });
+    const status = h("div", { role: "status" });
+    const actions = h("div", { class: "actions" });
+    const setHandle = (x) => {
+      if (handles[i]) handles[i].destroy();
+      handles[i] = x;
+    };
+    const editable = it.id && it.revision !== null && it.revision !== undefined;
+
+    function readOnly() {
+      editing = null;
+      body.replaceChildren();
+      status.replaceChildren();
+      const s = editor.showBody(body, it.body);
+      if (!s.ok) {
+        setHandle(null);
+        body.replaceChildren(
+          h("div", { class: "note warn" }, `这一条有${s.unsupported.join("、")}，编辑器第一版还表示不了，下面是原文；要改到条目页里改 Markdown。`),
+          h("pre", { class: "body" }, it.body || "（空）"));
+        actions.replaceChildren();
+        return;
+      }
+      setHandle(s);
+      actions.replaceChildren(editable
+        ? h("button", { type: "button", class: "secondary", onclick: startEdit }, "改这一条")
+        : null);
+      document.querySelectorAll(".item-section .actions button").forEach((b) => { b.disabled = false; });
+    }
+
+    function startEdit() {
+      if (editing) {
+        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一条：先保存或放弃正在改的那条。"));
+        return;
+      }
+      body.replaceChildren();
+      const state = h("span", { class: "muted small" }, "没有改动");
+      const ed = editor.editBody(body, it.body, () => {
+        state.textContent = ed.dirty() ? "改了，还没保存" : "没有改动";
+      });
+      setHandle(ed);
+      editing = ed;
+      const save = h("button", { type: "button", class: "primary", onclick: () => saveEdit(ed, save) }, "保存");
+      const cancel = h("button", { type: "button", class: "secondary", onclick: readOnly }, "放弃");
+      actions.replaceChildren(save, cancel, state);
+      status.replaceChildren(h("p", { class: "muted small" },
+        "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**）。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。保存会做成上下文仓库里的一个提交，提交者是你。"));
+      // 别的条目先不能点“改这一条”。
+      document.querySelectorAll(".item-section .actions button.secondary").forEach((b) => {
+        if (!actions.contains(b)) b.disabled = true;
+      });
+      ed.focus();
+    }
+
+    async function saveEdit(ed, save) {
+      if (!ed.dirty()) {
+        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "没有改动。"));
+        return;
+      }
+      save.disabled = true;
+      status.replaceChildren(h("p", { class: "muted" }, "正在保存…"));
+      const text = ed.markdown();
+      try {
+        const r = await api("POST", `/api/items/${enc(it.id)}/edit`, { base_revision: it.revision, body: text });
+        editing = null;
+        await showFile(d.path, `已保存「${it.title}」：第 ${r.revision} 版，提交 ${short(r.commit)}${remoteNote(r.remote)}。`, { id: it.id, revision: r.revision });
+      } catch (e) {
+        save.disabled = false;
+        if (e.status === 401) return;
+        if (e.body && e.body.code === "stale") return showStale(text, e);
+        status.replaceChildren(h("div", { class: "note err", role: "alert" }, e.message));
+      }
+    }
+
+    // 别人先改了：不覆盖，把现在的和你改的都列出来；编辑器里你改的还在。
+    async function showStale(text, e) {
+      let now = null;
+      try { now = (await api("GET", `/api/items/${enc(it.id)}`)).item; } catch { /* 取不到就只列你改的 */ }
+      status.replaceChildren(
+        h("div", { class: "note err", role: "alert" },
+          `别人先改了这一条（你打开的是第 ${it.revision} 版，现在是第 ${e.body.current ?? "?"} 版），这次没有保存。下面是两边的正文，对照着改完，点“重新打开”从现在的版本开始。`),
+        h("div", { class: "compare" },
+          h("div", {}, h("h3", {}, "现在的"), h("pre", { class: "body" }, now ? now.body || "（空）" : "（取不到）")),
+          h("div", {}, h("h3", {}, "你改的"), h("pre", { class: "body" }, text || "（空）"))),
+        h("div", { class: "actions" },
+          h("button", { type: "button", class: "secondary", onclick: () => { editing = null; showFile(d.path); } }, "重新打开")));
+    }
+
+    readOnly();
+    return h("section", { class: "panel item-section", "data-item": it.id || "" },
+      h("h2", {}, it.id ? h("a", { href: `#/items/${enc(it.id)}` }, it.title) : it.title),
+      h("div", { class: "meta" },
+        badge(kindWord(it.kind)),
+        h("span", {}, it.id ? `第 ${it.revision ?? "?"} 版` : "还没有 id（tcms assign-ids），先不能改"),
+        it.tags.length ? h("span", {}, it.tags.join("、")) : null,
+        it.review_by ? h("span", {}, `复核 ${it.review_by}`) : null),
+      body, actions, status);
+  }
+
 
   const scopeWord = (s) => (s === "org" ? "全公司（org）" : s.startsWith("team:") ? `团队 ${s.slice(5)}（${s}）` : s);
 

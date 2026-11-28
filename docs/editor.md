@@ -92,3 +92,16 @@
 - `scripts/review-demo.sh` 的示例仓库加了 `role-macro/口径.md`（几种块都有，最后一条有表格），用无头浏览器打开看过：块显示对，不能输入，表格那条显示原文，控制台没有报错。
 - 测试：`tcms-review` 的集成测试加了 `whole_file_for_editor`（取 JS 和许可声明、取整个文件、改一条以后版本号跟着变、错的路径、agent 的令牌）。
 
+### E1 第一个 PR（2026-11-28）
+
+- 文件页（`#/files/<路径>`）每条下面一个“改这一条”，点了换成可以输入的编辑器，一次只改一条。保存走现有的 `POST /api/items/{id}/edit`，只发正文和打开时的版本号；服务端照旧检查版本、写成一个提交（提交者是审核的人），所以接口没有改。
+- 发出去的正文是规范写法（第 3 节 `toMarkdown`）。“改了没有”是和打开时的正文的规范写法比，只是写法不同不算改；真改了保存时整条正文换成规范写法。
+- 别人先改了（409 `stale`）：不覆盖，把现在的正文和你改的并排列出来，编辑器里你改的还在；“重新打开”从现在的版本开始。
+- 新依赖（都是 MIT，挑发布满两周的版本）：`prosemirror-commands` 1.7、`prosemirror-history` 1.5、`prosemirror-keymap` 1.2、`prosemirror-inputrules` 1.6、`prosemirror-schema-list` 1.6，带进来 `rope-sequence`、`w3c-keyname`（MIT）。打包后约 330 KB。
+- `src/commands.ts`（不碰 DOM）：
+  - Markdown 快捷输入：`### ` 标题（`# `、`## ` 也给三级）、`- `/`* `/`+ ` 无序列表、`3. ` 有序列表、`> ` 引用、```` ```sql ```` 代码块、列表项开头 `[ ] `/`[x] ` 待办、一段里只打 `---` 换成分隔线；`**粗**`、`*斜*`、`~~删~~`、`` `代码` `` 打完收尾的记号换成样式。代码块里不换。退格撤掉刚换的。
+  - 快捷键：Ctrl/⌘-Z 撤销，Ctrl/⌘-Shift-Z、Ctrl/⌘-Y 重做；Ctrl/⌘-B/I/E 粗体、斜体、行内代码，Ctrl/⌘-Shift-X 删除线；回车在待办里接着是没勾的待办；Tab、Shift-Tab 列表缩进；Shift-回车 硬换行；Ctrl/⌘-回车 勾选待办（代码块里是跳出代码块）；Ctrl/⌘-Shift-9 普通列表项和待办互换；Ctrl-Shift-0/3–6 段落、三到六级标题，Ctrl-Shift-\\ 代码块。
+  - 点待办前面的方框勾上、取消（`edit.ts`）。
+- 测试：`test/commands.test.ts` 7 个（拿一个假的 view 一个字一个字地打），`npm test` 共 37 个。`scripts/editor-walk.js`：无头浏览器对着 `review-demo.sh` 的数据把上面这些点一遍（快捷输入、保存成提交、规范写法写进文件、勾待办、撤销、放弃、别人先改了时停下），开发机上全过，不进 CI（要起 PostgreSQL 和服务）。
+- 还没做：粘贴 Markdown 和网页（E1 第二个 PR）；改了没保存就点链接离开会丢（关页面、刷新浏览器会问），草稿在 E2。
+
