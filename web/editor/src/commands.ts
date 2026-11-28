@@ -29,7 +29,7 @@ import { MAX_HEADING, MIN_HEADING, schema } from "./schema.ts";
 const { nodes, marks } = schema;
 
 /** 光标所在的列表项（最里面那层），和它的位置。 */
-function listItemAt(state: EditorState): { node: Node; pos: number } | null {
+export function listItemAt(state: EditorState): { node: Node; pos: number } | null {
   const { $from } = state.selection;
   for (let d = $from.depth; d > 0; d--) {
     const node = $from.node(d);

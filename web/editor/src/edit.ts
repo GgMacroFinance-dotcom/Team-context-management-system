@@ -6,6 +6,7 @@ import { EditorState, Plugin } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
 
 import { editPlugins } from "./commands.ts";
+import { slashPlugin } from "./slash.ts";
 import { UnsupportedError, normalize, toDoc, toMarkdown } from "./markdown.ts";
 import { cleanHTML, clipboardParser, markdownSlice, preferMarkdown, sliceToMarkdown } from "./paste.ts";
 import { schema } from "./schema.ts";
@@ -61,12 +62,16 @@ const clipboard = new Plugin({
   },
 });
 
-/** 在 `el` 里打开一条正文来改。`onChange` 在每次改动以后调。 */
-export function editBody(
-  el: HTMLElement,
-  markdown: string,
-  onChange: () => void = () => {},
-): Editing | CannotEdit {
+export interface EditOptions {
+  /** 每次改动以后调。 */
+  onChange?: () => void;
+  /** 比“改了没有”用的原文。从草稿接着改时，`markdown` 是草稿、这里是这一条现在的正文。默认就是 `markdown`。 */
+  original?: string;
+}
+
+/** 在 `el` 里打开一条正文来改。 */
+export function editBody(el: HTMLElement, markdown: string, options: EditOptions = {}): Editing | CannotEdit {
+  const onChange = options.onChange ?? (() => {});
   let doc;
   try {
     doc = toDoc(markdown);
@@ -74,9 +79,15 @@ export function editBody(
     if (e instanceof UnsupportedError) return { ok: false, unsupported: e.what };
     throw e;
   }
-  const original = normalize(markdown);
+  let original: string;
+  try {
+    original = normalize(options.original ?? markdown);
+  } catch {
+    // 原文有表示不了的写法（草稿是在这之前存的）：怎么改都算改了。
+    original = "\u0000";
+  }
   const view: EditorView = new EditorView(el, {
-    state: EditorState.create({ doc, plugins: [...editPlugins(), taskClick, clipboard] }),
+    state: EditorState.create({ doc, plugins: [slashPlugin(), ...editPlugins(), taskClick, clipboard] }),
     attributes: { class: "tcms-body editing", spellcheck: "false" },
     dispatchTransaction(tr) {
       view.updateState(view.state.apply(tr));

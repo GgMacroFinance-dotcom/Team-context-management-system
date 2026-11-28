@@ -1,5 +1,6 @@
 // 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条、用 Markdown 快捷输入加块、
-// 勾待办、撤销、保存成提交；别人先改了时停下、两边都列出来；粘贴网页、代码编辑器里的 Markdown、纯文本，复制出来是 Markdown。
+// 勾待办、撤销、保存成提交；别人先改了时停下、两边都列出来；粘贴网页、代码编辑器里的 Markdown、纯文本，复制出来是 Markdown；
+// 斜杠菜单、编辑时改标题和标签、草稿（点到别处再回来接着改）。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/editor-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -177,6 +178,47 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   check(pasted.includes('### 网页标题\n\n一段**粗**\n\n- [x] 网页待办\n\n```py\nx = 1\n```'), '文件里是粘进来的块');
   check(pasted.includes('### 从编辑器来\n\n- 甲\n- 乙') && pasted.includes('只有纯文本的**粗体**'), '文件里有粘进来的 Markdown');
   await shot('03-pasted');
+
+  // 斜杠菜单：行首打 /db 回车变成待办；顺手改标题和标签。
+  await section(RULE).getByRole('button', { name: '改这一条' }).click();
+  await toEnd(RULE);
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('/');
+  await page.waitForSelector('.slash-menu:not([hidden]) .slash-item');
+  check(await page.locator('.slash-menu .slash-item').count() === 11, '行首打 / 弹出斜杠菜单');
+  await page.keyboard.type('db');
+  check(await page.locator('.slash-menu .slash-item').count() === 1, '接着打字筛选');
+  await shot('04-slash');
+  await page.keyboard.press('Enter');
+  check(await page.locator('.slash-menu').isHidden(), '选了以后菜单关掉');
+  await page.keyboard.type('斜杠菜单加的待办');
+  check(await editor(RULE).locator('li[data-checked=false]', { hasText: '斜杠菜单加的待办' }).count() === 1, '斜杠菜单把段落变成待办');
+  await section(RULE).locator('.prop-title').fill('同比和环比怎么算');
+  await section(RULE).locator('.prop-tags').fill('口径、同比');
+  await section(RULE).getByRole('button', { name: '保存' }).click();
+  check(await saved('已保存「同比和环比怎么算」：第 5 版'), '标题、标签和正文一起保存成第 5 版');
+  const props = fileText();
+  check(props.includes('## 同比和环比怎么算') && props.includes('- [ ] 斜杠菜单加的待办'), '文件里标题改了、待办在');
+  check(/<!-- ctx id=ctx_01JDX4M6Q8EEEEEEEEEEEEEEEE[^>]*tags="口径, 同比"/.test(props), '文件里标签改了');
+
+  // 草稿：改到一半点到别处，回来接着改，保存。
+  await section(STEPS).getByRole('button', { name: '改这一条' }).click();
+  await toEnd(STEPS);
+  await page.keyboard.type('写到一半');
+  await page.waitForTimeout(500);
+  await page.click('nav a[data-tab=items]');
+  await page.waitForSelector('#scope');
+  await page.goBack();
+  await page.waitForSelector(`section[data-item="${STEPS}"] .draft-note`);
+  check((await section(STEPS).locator('.draft-note').textContent()).includes('有没保存的草稿'), '回来看到草稿');
+  check(!(await section(STEPS).locator('.tcms-body').textContent()).includes('写到一半'), '没保存前页面上还是原来的');
+  await section(STEPS).getByRole('button', { name: '接着改' }).click();
+  check((await editor(STEPS).textContent()).includes('写到一半'), '接着改：草稿里的字还在');
+  check((await section(STEPS).locator('.actions').first().textContent()).includes('改了，还没保存'), '接着改：显示改了还没保存');
+  await section(STEPS).getByRole('button', { name: '保存' }).click();
+  check(await saved('已保存「周报前要做的」：第 3 版'), '草稿保存成第 3 版');
+  check(fileText().includes('写到一半'), '文件里有草稿里的字');
+  check(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tcms-draft:')).length) === 0, '保存以后草稿删掉了');
 
   check(errors.length === 0, `控制台没有报错${errors.length ? '：' + errors.join('；') : ''}`);
   await browser.close();
