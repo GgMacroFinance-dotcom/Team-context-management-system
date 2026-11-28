@@ -1,0 +1,32 @@
+// 打进审核页的入口（docs/editor.md 第 4 节）：esbuild 把它和依赖打成 crates/tcms-review/assets/editor/editor.js，
+// 网页上是全局的 `tcmsEditor`。E0 只读：把一条的正文显示成块；E1 起在这里加编辑。
+
+import { EditorState } from "prosemirror-state";
+import { EditorView } from "prosemirror-view";
+
+import { UnsupportedError, toDoc } from "./markdown.ts";
+
+export interface Shown {
+  /** 显示成块了没有。 */
+  ok: boolean;
+  /** 显示不了时，正文里第一版表示不了的写法（表格、图片、HTML）。 */
+  unsupported: string[];
+  destroy(): void;
+}
+
+/** 在 `el` 里把一条的正文显示成只读的块。表示不了的正文不碰 `el`，返回 `ok: false`。 */
+export function showBody(el: HTMLElement, markdown: string): Shown {
+  let doc;
+  try {
+    doc = toDoc(markdown);
+  } catch (e) {
+    if (e instanceof UnsupportedError) return { ok: false, unsupported: e.what, destroy() {} };
+    throw e;
+  }
+  const view = new EditorView(el, {
+    state: EditorState.create({ doc }),
+    editable: () => false,
+    attributes: { class: "tcms-body" },
+  });
+  return { ok: true, unsupported: [], destroy: () => view.destroy() };
+}

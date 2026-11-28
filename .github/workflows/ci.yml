@@ -49,7 +49,7 @@ jobs:
           ./target/release/tcms bench read --check
           ./target/release/tcms bench serve --check
 
-  # 编辑器的前端（web/editor，docs/editor.md）：类型检查、Markdown 往返测试。
+  # 编辑器的前端（web/editor，docs/editor.md）：类型检查、Markdown 往返测试、提交的打包结果是不是最新的。
   editor:
     runs-on: ubuntu-latest
     defaults:
@@ -67,3 +67,5 @@ jobs:
         run: npm run typecheck
       - name: test
         run: npm test
+      - name: bundle is up to date
+        run: npm run check-build

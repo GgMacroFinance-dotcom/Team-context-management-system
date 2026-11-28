@@ -166,3 +166,24 @@ h1.section { margin-top: 36px; }
 /* 晋升的理由是一两句话，不用正文那么高的框。 */
 textarea.reason { min-height: 72px; font-family: inherit; font-size: inherit; }
 
+
+/* 整个文件按块显示（web/editor 打包的编辑器，E0 只读）。 */
+.item-section { margin-bottom: 16px; }
+.item-section h2 { margin-top: 0; }
+.blocks .tcms-body { outline: none; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.blocks .tcms-body > :first-child { margin-top: 0; }
+.blocks .tcms-body > :last-child { margin-bottom: 0; }
+.blocks blockquote { margin: 8px 0; padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
+.blocks pre { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; overflow-x: auto; }
+.blocks pre code { font-family: var(--mono); font-size: 13px; white-space: pre; }
+.blocks code { background: var(--badge); border-radius: 4px; padding: 0 3px; }
+.blocks pre code { background: none; padding: 0; }
+.blocks hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+.blocks li[data-checked] { list-style: none; position: relative; }
+.blocks li[data-checked]::before { position: absolute; left: -1.4em; font-family: var(--mono); }
+.blocks li[data-checked="false"]::before { content: "☐"; }
+.blocks li[data-checked="true"]::before { content: "☑"; }
+.blocks li[data-checked="true"] > p { color: var(--muted); text-decoration: line-through; }
+main > .meta, .item-section .meta { color: var(--muted); font-size: 13px; display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 10px; }
+.blocks li > p { margin: 2px 0; }
+.blocks ul, .blocks ol { margin: 6px 0; }

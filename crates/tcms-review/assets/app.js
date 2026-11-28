@@ -77,7 +77,13 @@
   }
 
   const enc = encodeURIComponent;
-  const render = (...nodes) => main.replaceChildren(...nodes.filter((n) => n));
+  // 编辑器显示的块（只读的 ProseMirror），换页时拆掉。
+  let views = [];
+  const render = (...nodes) => {
+    views.forEach((v) => v.destroy());
+    views = [];
+    main.replaceChildren(...nodes.filter((n) => n));
+  };
   const failNote = (e) => h("div", { class: "note err", role: "alert" }, e.message);
   const kindWord = (k) => KIND[k] || k;
   const badge = (text, cls) => h("span", { class: `badge ${cls || ""}` }, text);
@@ -217,6 +223,7 @@
     try {
       if (tab === "due") await showDue();
       else if (tab === "items") await (parts[1] ? showItem(parts[1]) : showItems());
+      else if (tab === "files" && parts.length > 1) { setTab("items"); await showFile(parts.slice(1).join("/")); }
       else if (tab === "promotions") await showPromotions();
       else if (tab === "proposals") await (parts[1] ? showProposal(parts[1]) : showProposals());
       else location.hash = "#/proposals";
@@ -488,7 +495,7 @@
       h("div", { class: "panel" }, fields([
         ["id", h("code", {}, it.id)],
         ["版本", `第 ${it.revision} 版`],
-        ["文件", h("code", {}, it.path)],
+        ["文件", [h("code", {}, it.path), " ", h("a", { href: fileHref(it.path) }, "按块看整个文件")]],
         ["提交", h("code", {}, it.commit_id)],
         ["标签", it.tags.length ? it.tags.join("、") : null],
         ["负责人", it.owner],
@@ -502,6 +509,58 @@
     if (it.status === "active") parts.push(h("h2", {}, "改这一条"), editItem(it, status), status);
     if (d.promote_to.length) parts.push(h("h2", {}, "提到更大范围"), promoteItem(it, d.promote_to));
     render(...parts);
+  }
+
+  // ---------- 整个文件（编辑器，docs/editor.md；E0 只读） ----------
+
+  const fileHref = (path) => `#/files/${path.split("/").map(enc).join("/")}`;
+
+  // 编辑器的 JS（web/editor 打包的）比审核页大得多，打开文件时才加载，只加载一次。
+  let editorLib = null;
+  function loadEditor() {
+    if (!editorLib) {
+      editorLib = new Promise((ok, fail) => {
+        document.head.append(h("script", {
+          src: "/review/editor/editor.js",
+          onload: () => (window.tcmsEditor ? ok(window.tcmsEditor) : fail(new Error("编辑器没加载好"))),
+          onerror: () => { editorLib = null; fail(new Error("编辑器加载不了")); },
+        }));
+      });
+    }
+    return editorLib;
+  }
+
+  async function showFile(path) {
+    const [d, editor] = await Promise.all([api("GET", `/api/files/${path.split("/").map(enc).join("/")}`), loadEditor()]);
+    const sections = [];
+    const shown = [];
+    for (const it of d.items) {
+      const body = h("div", { class: "blocks" });
+      const s = editor.showBody(body, it.body);
+      if (s.ok) shown.push(s);
+      sections.push(h("section", { class: "panel item-section" },
+        h("h2", {}, it.id ? h("a", { href: `#/items/${enc(it.id)}` }, it.title) : it.title),
+        h("div", { class: "meta" },
+          badge(kindWord(it.kind)),
+          h("span", {}, it.id ? `第 ${it.revision ?? "?"} 版` : "还没有 id（tcms assign-ids）"),
+          it.tags.length ? h("span", {}, it.tags.join("、")) : null,
+          it.review_by ? h("span", {}, `复核 ${it.review_by}`) : null),
+        s.ok ? body : [
+          h("div", { class: "note warn" }, `这一条有${s.unsupported.join("、")}，编辑器第一版还表示不了，下面是原文。`),
+          h("pre", { class: "body" }, it.body || "（空）"),
+        ]));
+    }
+    render(
+      h("div", { class: "crumbs" }, h("a", { href: "#/items" }, "← 条目列表")),
+      h("h1", { class: "mono" }, d.path),
+      h("div", { class: "meta" },
+        badge(d.scope),
+        h("span", {}, `${d.items.length} 条`),
+        h("span", {}, `提交 ${short(d.commit)}`),
+        h("span", {}, "只读（编辑在下一步做）")),
+      d.warnings.length ? h("div", { class: "note warn" }, d.warnings.map((w) => h("div", {}, `${w.line ? `第 ${w.line} 行：` : ""}${w.message}`))) : null,
+      sections.length ? h("div", {}, sections) : h("div", { class: "panel empty" }, "这个文件里没有条目。"));
+    views = shown;
   }
 
   const scopeWord = (s) => (s === "org" ? "全公司（org）" : s.startsWith("team:") ? `团队 ${s.slice(5)}（${s}）` : s);

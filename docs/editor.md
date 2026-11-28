@@ -83,3 +83,12 @@
 - 基准 `npm run bench`：100 条、共约 5 万字的正文，读进来再写回去，中位数约 18 毫秒、p95 约 29 毫秒（开发机，2026-11-28）。不进 CI 门槛。
 - esbuild 打包、服务端取文件的接口、编辑页只读显示，在 E0 的后一半。
 
+### E0 后一半（2026-11-28）
+
+- 打包：`npm run build`（`web/editor/build.ts`，esbuild 0.28，MIT）把 `src/main.ts` 和依赖打成 `crates/tcms-review/assets/editor/editor.js`（压缩后约 300 KB），旁边写 `LICENSES.txt`（打进去的每个依赖的名字、版本、许可证全文）。两个文件都提交进仓库，`include_str!` 编进程序，只装 Rust 也能构建。同一个 esbuild 版本、同样的依赖，打出来一字不差；CI 的 `editor` 这一项跑 `npm run check-build`，和提交的对不上就报错。
+- 加了 `prosemirror-state` 1.4、`prosemirror-view` 1.42（MIT），显示块用。
+- 服务端：`GET /api/files/{path}`，路径照 `encodeURIComponent` 一段一段编码。回索引到的那个提交里的原文、文件开头的默认值、每条的 id、版本号、属性、正文、所在的行（`span`，从 0 开始、左闭右开），和解析时的警告。版本号和文件取自同一个提交，不会一新一旧。不是条目文件的路径回 400，没有的文件回 404。保存（`POST`）在 E1。
+- 网页：条目页的“文件”后面多一个“按块看整个文件”，打开 `#/files/<路径>`。编辑器的 JS 这时才加载（只加载一次），每条显示成只读的块，标题点进去是原来的条目页。有表格、图片、HTML 的条目显示原文，写明第一版表示不了。CSP 没改。
+- `scripts/review-demo.sh` 的示例仓库加了 `role-macro/口径.md`（几种块都有，最后一条有表格），用无头浏览器打开看过：块显示对，不能输入，表格那条显示原文，控制台没有报错。
+- 测试：`tcms-review` 的集成测试加了 `whole_file_for_editor`（取 JS 和许可声明、取整个文件、改一条以后版本号跟着变、错的路径、agent 的令牌）。
+

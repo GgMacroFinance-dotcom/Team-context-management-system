@@ -619,3 +619,80 @@ pub(crate) async fn edit(
         .await
         .map(Json)
 }
+
+/// 整个条目文件（编辑器打开一页，`docs/editor.md` 第 4 节）：索引到的那个提交里的原文，加上每条的位置、
+/// 属性和版本号。版本号和 `/api/items` 的一样，以后保存时拿它检查别人有没有先改。
+/// 还没分配 id 的条目 `id`、`revision` 是空的。
+pub(crate) async fn file(State(state): State<AppState>, Path(path): Path<String>) -> ApiResult {
+    if tcms_core::scope_of_path(&path).is_none()
+        || path
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            format!("不是条目文件的路径：{path}（第一层目录是范围，扩展名是 .md）"),
+        ));
+    }
+    let index = state.live.current();
+    let corpus = index.corpus();
+    let Some(commit) = corpus.commit.clone() else {
+        return Err(not_found("个文件", &path));
+    };
+    let Some(text) = read_file(&state, &commit, &path)? else {
+        return Err(not_found("个文件", &path));
+    };
+    let parsed = tcms_core::parse_file(&path, &text);
+    let items: Vec<Value> = parsed
+        .items
+        .iter()
+        .map(|it| {
+            let id = it.id.as_ref().map(|i| i.as_str().to_owned());
+            let revision = id
+                .as_deref()
+                .and_then(|i| corpus.get(i))
+                .map(|c| c.revision);
+            json!({
+                "id": id, "revision": revision, "kind": it.kind.as_str(), "title": it.title,
+                "body": it.body, "tags": it.tags, "owner": it.owner, "review_by": it.review_by,
+                "supersedes": it.supersedes.as_ref().map(|s| s.as_str()), "line": it.line,
+                "span": [it.span.0, it.span.1],
+            })
+        })
+        .collect();
+    let d = &parsed.defaults;
+    Ok(Json(json!({
+        "path": path,
+        "scope": tcms_core::scope_of_path(&path).map(|s| s.to_string()),
+        "commit": commit,
+        "text": text,
+        "defaults": {"kind": d.kind, "tags": d.tags, "owner": d.owner, "review_by": d.review_by},
+        "items": items,
+        "warnings": parsed.warnings,
+    })))
+}
+
+/// 读索引到的那个提交里的一个文件。没有这个文件时是 `None`。
+fn read_file(state: &AppState, commit: &str, path: &str) -> Result<Option<String>, ApiError> {
+    let read = || -> Result<Option<String>, String> {
+        let repo = ContextRepo::open(state.writer.repo()).map_err(|e| e.to_string())?;
+        let id = tcms_git::ObjectId::from_hex(commit.as_bytes()).map_err(|e| e.to_string())?;
+        let Some(blob) = repo
+            .files(id)
+            .map_err(|e| e.to_string())?
+            .get(path)
+            .copied()
+        else {
+            return Ok(None);
+        };
+        let bytes = repo.read_blob(blob).map_err(|e| e.to_string())?;
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("{path} 不是 UTF-8"))
+    };
+    read().map_err(|e| {
+        eprintln!("读 {path} 出错：{e}");
+        ApiError::internal(format!("读文件出错：{e}"))
+    })
+}
