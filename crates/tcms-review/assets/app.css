@@ -211,3 +211,5 @@ li.ProseMirror-selectednode { outline: none; }
 }
 .slash-item { padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 14px; }
 .slash-item.on, .slash-item:hover { background: var(--badge); }
+.new-item { border-style: dashed; }
+.page-tools { margin-bottom: 16px; }

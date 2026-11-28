@@ -555,19 +555,33 @@
 
   const filePath = (path) => `/api/files/${path.split("/").map(enc).join("/")}`;
 
-  // `expect`：刚保存的那条和它的新版本号。索引跟上新提交要一点时间，没跟上时稍等再取。
+  // `expect`：刚保存的那条和它的新版本号（`{id, revision}`），或者整页保存的提交（`{commit}`）。
+  // 索引跟上新提交要一点时间，没跟上时稍等再取。
   async function showFile(path, flash, expect) {
     const editor = await loadEditor();
     let d = await api("GET", filePath(path));
-    for (let i = 0; expect && i < 20; i++) {
+    const behind = (d) => {
+      if (!expect) return false;
+      if (expect.commit) return d.commit !== expect.commit;
       const it = d.items.find((x) => x.id === expect.id);
-      if (!it || (it.revision ?? 0) >= expect.revision) break;
+      return it && (it.revision ?? 0) < expect.revision;
+    };
+    for (let i = 0; behind(d) && i < 20; i++) {
       await new Promise((ok) => setTimeout(ok, 250));
       d = await api("GET", filePath(path));
     }
     editing = null;
     const handles = [];
-    const sections = d.items.map((it, i) => fileSection(d, it, editor, handles, i));
+    const pageStatus = h("div", { role: "status" });
+    const page = pageOps(d, pageStatus);
+    const list = h("div", {});
+    const sections = d.items.map((it, i) => fileSection(d, it, editor, handles, i, page, list));
+    list.replaceChildren(...sections);
+    page.openNew = (at) => newItem(d, editor, handles, page, list, at);
+    const addLast = page.ready
+      ? h("div", { class: "actions page-tools" },
+        h("button", { type: "button", class: "secondary", onclick: () => page.openNew(d.items.length) }, sections.length ? "在最后加一条" : "加一条"))
+      : (d.items.length ? h("p", { class: "muted small" }, "这个文件里有还没 id 的条目，补上 id（tcms assign-ids）以后才能加条目、排顺序、归档。") : null);
     render(
       h("div", { class: "crumbs" }, h("a", { href: "#/items" }, "← 条目列表")),
       h("h1", { class: "mono" }, d.path),
@@ -577,13 +591,130 @@
         h("span", {}, `提交 ${short(d.commit)}`)),
       flash ? h("div", { class: "note ok", role: "status" }, flash) : null,
       d.warnings.length ? h("div", { class: "note warn" }, d.warnings.map((w) => h("div", {}, `${w.line ? `第 ${w.line} 行：` : ""}${w.message}`))) : null,
-      sections.length ? h("div", {}, sections) : h("div", { class: "panel empty" }, "这个文件里没有条目。"));
+      sections.length ? list : h("div", { class: "panel empty" }, "这个文件里没有条目。"),
+      sections.length ? null : list,
+      pageStatus, addLast);
     views = handles;
+  }
+
+  // 整页的改动（POST /api/files/{path}，docs/editor.md E2）：加一条、上移下移、归档，每次是一个提交。
+  // 文件里每一条都带打开时的版本号；有人先改了、或者文件里多了别人刚加的条目，整页停下，什么都不改。
+  function pageOps(d, pageStatus) {
+    const ready = d.items.every((x) => x.id && x.revision !== null && x.revision !== undefined);
+    const listed = () => d.items.map((x) => ({ id: x.id, base_revision: x.revision }));
+    const titleOf = (id) => {
+      const x = d.items.find((y) => y.id === id);
+      return x ? `「${x.title}」` : id;
+    };
+    function fail(e) {
+      const code = e.body && e.body.code;
+      const why = {
+        stale: () => `别人先改了${titleOf(e.body.item)}（现在是第 ${e.body.current ?? "?"} 版），这次没有保存。`,
+        target_gone: () => `${titleOf(e.body.item)}已经不在了（归档或被取代了），这次没有保存。`,
+        file_changed: () => "这个文件在你打开以后多了条目（别人刚加的），这次没有保存。",
+      }[code];
+      if (!why) return h("div", { class: "note err", role: "alert" }, e.message);
+      return h("div", { class: "note err", role: "alert" }, `${why()}重新打开看看现在的样子再改。`,
+        h("div", { class: "actions" },
+          h("button", { type: "button", class: "secondary", onclick: () => showFile(d.path) }, "重新打开")));
+    }
+    // 出错时写在 `where`（那一条下面，或者页面下面）。成功了整页重新打开。
+    async function save(body, done, where) {
+      const out = where || pageStatus;
+      out.replaceChildren(h("p", { class: "muted" }, "正在保存…"));
+      try {
+        const r = await api("POST", filePath(d.path), body);
+        editing = null;
+        await showFile(d.path, `${done}：提交 ${short(r.commit)}${remoteNote(r.remote)}。`, { commit: r.commit });
+        return r;
+      } catch (e) {
+        if (e.status !== 401) out.replaceChildren(fail(e));
+        return null;
+      }
+    }
+    return {
+      ready,
+      move(i, delta, where) {
+        const items = listed();
+        const j = i + delta;
+        [items[i], items[j]] = [items[j], items[i]];
+        return save({ items }, `已把「${d.items[i].title}」${delta < 0 ? "上移" : "下移"}`, where);
+      },
+      archive(i, where) {
+        const items = listed();
+        const [gone] = items.splice(i, 1);
+        return save({ items, archive: [gone] }, `已归档「${d.items[i].title}」`, where);
+      },
+      // 插在第 `at` 条前面（从 0 数）。
+      add(at, item, where) {
+        const items = listed();
+        items.splice(at, 0, item);
+        return save({ items }, `已加上「${item.title}」`, where);
+      },
+    };
+  }
+
+  // 一次只改一处：改着一条或加着一条时，别的按钮先不能点。
+  const lockOthers = (keep) => document.querySelectorAll(".item-section .actions button, .page-tools button").forEach((b) => {
+    if (!keep.contains(b)) b.disabled = true;
+  });
+  const unlockAll = () => document.querySelectorAll(".item-section .actions button, .page-tools button").forEach((b) => {
+    if (!b.hasAttribute("data-fixed")) b.disabled = false;
+  });
+
+  // 新加一条：插在第 `at` 条前面。类型、标签默认用文件开头写的。
+  function newItem(d, editor, handles, page, list, at) {
+    if (editing) return;
+    const kinds = Object.keys(KIND);
+    const kind = h("select", { class: "prop-kind", "aria-label": "类型" },
+      kinds.map((k) => h("option", { value: k }, `${KIND[k]}（${k}）`)));
+    kind.value = kinds.includes(d.defaults.kind) ? d.defaults.kind : "fact";
+    const title = h("input", { type: "text", class: "prop-title", value: "", "aria-label": "标题", placeholder: "新条目的标题" });
+    const tags = h("input", { type: "text", class: "prop-tags", value: (d.defaults.tags || []).join("、"), placeholder: "用顿号或逗号隔开", "aria-label": "标签" });
+    const review = h("input", { type: "date", class: "prop-review", value: d.defaults.review_by || "", "aria-label": "复核日期" });
+    const holder = h("div", { class: "blocks" });
+    const status = h("div", { role: "status" });
+    const ed = editor.editBody(holder, "", {});
+    handles.push(ed);
+    let form = null;
+    const close = () => {
+      ed.destroy();
+      form.remove();
+      editing = null;
+      unlockAll();
+    };
+    const save = h("button", { type: "button", class: "primary", onclick: async () => {
+      const t = title.value.trim();
+      if (!t) {
+        status.replaceChildren(h("div", { class: "note err", role: "alert" }, "标题不能空着。"));
+        return;
+      }
+      save.disabled = true;
+      const item = { kind: kind.value, title: t, body: ed.markdown(), tags: splitTags(tags.value) };
+      if (review.value) item.review_by = review.value;
+      if (!await page.add(at, item, status)) save.disabled = false;
+    } }, "保存");
+    const cancel = h("button", { type: "button", class: "secondary", onclick: close }, "放弃");
+    form = h("section", { class: "panel item-section new-item" },
+      h("h2", {}, at >= d.items.length ? "在最后加一条" : `加在「${d.items[at].title}」前面`),
+      h("div", { class: "edit-grid" },
+        holder,
+        h("div", { class: "props" },
+          h("label", {}, "标题", title),
+          h("label", {}, "类型", kind),
+          h("label", {}, "标签", tags),
+          h("label", {}, "复核日期（空着表示不用复核）", review))),
+      h("div", { class: "actions" }, save, cancel),
+      status);
+    list.insertBefore(form, list.children[at] || null);
+    editing = { dirty: () => !!title.value.trim() || ed.dirty(), destroy: () => ed.destroy() };
+    lockOthers(form);
+    title.focus();
   }
 
   // 文件里的一条：平时只读显示；点“改这一条”换成编辑器，旁边是标题、标签、复核日期。保存走 /api/items/{id}/edit，
   // 带上打开时的版本号。改的时候存草稿，下次打开这一页可以接着改。
-  function fileSection(d, it, editor, handles, i) {
+  function fileSection(d, it, editor, handles, i, page) {
     const body = h("div", { class: "blocks" });
     const status = h("div", { role: "status" });
     const actions = h("div", { class: "actions" });
@@ -592,6 +723,32 @@
       handles[i] = x;
     };
     const editable = it.id && it.revision !== null && it.revision !== undefined;
+    const last = i === d.items.length - 1;
+    // 上移、下移、在下面加一条、归档：整页保存，马上做成一个提交。归档要点两次。
+    const tools = () => {
+      if (!page.ready) return [];
+      let armed = null;
+      const archive = h("button", { type: "button", class: "danger", onclick: () => {
+        if (!armed) {
+          archive.textContent = "再点一次确认归档";
+          armed = setTimeout(() => { archive.textContent = "归档"; armed = null; }, 4000);
+          return;
+        }
+        clearTimeout(armed);
+        archive.disabled = true;
+        page.archive(i, status).then((r) => { if (!r) archive.disabled = false; });
+      } }, "归档");
+      const move = (delta, label, fixed) => h("button", {
+        type: "button", class: "secondary", disabled: fixed, "data-fixed": fixed,
+        onclick: () => page.move(i, delta, status),
+      }, label);
+      return [
+        move(-1, "上移", i === 0),
+        move(1, "下移", last),
+        h("button", { type: "button", class: "secondary", onclick: () => page.openNew(i + 1) }, "在下面加一条"),
+        archive,
+      ];
+    };
 
     function readOnly() {
       editing = null;
@@ -603,13 +760,13 @@
         body.replaceChildren(
           h("div", { class: "note warn" }, `这一条有${s.unsupported.join("、")}，编辑器第一版还表示不了，下面是原文；要改到条目页里改 Markdown。`),
           h("pre", { class: "body" }, it.body || "（空）"));
-        actions.replaceChildren();
+        actions.replaceChildren(...tools());
         return;
       }
       setHandle(s);
       actions.replaceChildren(editable
         ? h("button", { type: "button", class: "secondary", onclick: () => startEdit(null) }, "改这一条")
-        : null);
+        : null, ...tools());
       const draft = editable ? drafts.get(it.id) : null;
       if (draft) {
         const later = draft.revision !== it.revision
@@ -621,13 +778,13 @@
             h("button", { type: "button", class: "primary", onclick: () => startEdit(draft) }, "接着改"),
             h("button", { type: "button", class: "secondary", onclick: () => { drafts.drop(it.id); readOnly(); } }, "丢掉草稿"))));
       }
-      document.querySelectorAll(".item-section .actions button").forEach((b) => { b.disabled = false; });
+      unlockAll();
     }
 
     // `draft` 不是空的时候从草稿接着改：版本号用草稿的（后来别人改过时保存会停下、让人对照）。
     function startEdit(draft) {
       if (editing) {
-        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一条：先保存或放弃正在改的那条。"));
+        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一处：先保存或放弃正在改的那条。"));
         return;
       }
       const base = draft ? draft.revision : it.revision;
@@ -679,10 +836,8 @@
       status.replaceChildren(h("p", { class: "muted small" },
         "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**），行首打 / 挑块的种类。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。改的时候草稿存在这个浏览器里；保存会做成上下文仓库里的一个提交，提交者是你。"));
       if (draft) changed();
-      // 别的条目先不能点“改这一条”。
-      document.querySelectorAll(".item-section .actions button").forEach((b) => {
-        if (!actions.contains(b)) b.disabled = true;
-      });
+      // 别的条目先不能点“改这一条”，也不能排顺序、加、归档。
+      lockOthers(actions);
       ed.focus();
 
       async function saveEdit(btn) {

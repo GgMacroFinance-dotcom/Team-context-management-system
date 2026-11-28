@@ -1436,3 +1436,175 @@ async fn whole_file_for_editor() {
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
+
+/// HEAD 里一个文件的内容（没有时为空）。
+fn head_text(f: &Fixture, path: &str) -> Option<String> {
+    let head = f.repo.head().unwrap()?;
+    let blob = *f.repo.files(head).unwrap().get(path)?;
+    Some(String::from_utf8(f.repo.read_blob(blob).unwrap()).unwrap())
+}
+
+#[tokio::test]
+async fn save_whole_file() {
+    let Some(f) = fixture().await else { return };
+    let path = "role-macro/日历.md";
+    let url = format!("/api/files/{}", url_path(path));
+    let save = |body: Value| {
+        let url = url.clone();
+        let f = &f;
+        async move { post(f, &url, body).await }
+    };
+    let ok = |r: &Reply| {
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&r.body)
+        );
+        serde_json::from_slice::<Value>(&r.body).unwrap()
+    };
+
+    // 换顺序、加一条（在中间）、改一条：一个提交。
+    let r = save(json!({"items": [
+        {"id": LATER, "base_revision": 1},
+        {"kind": "reference", "title": "新加的日历", "body": "- 一\n- 二", "tags": ["日历"]},
+        {"id": OLD, "base_revision": 1, "body": "2019 年的，作废了。"},
+    ]}))
+    .await;
+    let d = ok(&r);
+    assert_eq!(d["moved"], true);
+    assert_eq!(d["edited"], json!([OLD]));
+    let added = d["added"][0].as_str().unwrap().to_owned();
+    assert!(added.starts_with("ctx_"));
+    assert_eq!(d["items"][0], json!({"id": LATER, "revision": 1}));
+    assert_eq!(d["items"][1], json!({"id": added, "revision": 1}));
+    assert_eq!(d["items"][2], json!({"id": OLD, "revision": 2}));
+    let text = head_text(&f, path).unwrap();
+    let later = text.find("## 以后的发布日历").unwrap();
+    let new = text.find("## 新加的日历").unwrap();
+    let old = text.find("## 旧的发布日历").unwrap();
+    assert!(later < new && new < old, "{text}");
+    assert!(
+        text.contains(&format!(
+            "<!-- ctx id={added} kind=reference tags=日历 -->\n\n- 一\n- 二\n"
+        )),
+        "{text}"
+    );
+    // 原有的 owner 留着。
+    assert!(text.contains("owner=alice"), "{text}");
+    let row = f.store.get_item(&added).await.unwrap().unwrap();
+    assert_eq!(row.title, "新加的日历");
+    assert_eq!(row.tags, ["日历"]);
+
+    // 版本号落后的一条：整页停下，回答里写着是哪一条。
+    let r = save(json!({"items": [
+        {"id": LATER, "base_revision": 1},
+        {"id": added, "base_revision": 1},
+        {"id": OLD, "base_revision": 1, "title": "x"},
+    ]}))
+    .await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let e: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(e["code"], "stale");
+    assert_eq!(e["item"], OLD);
+    assert_eq!(e["current"], 2);
+
+    // 漏写了文件里的一条（比如别人刚加的）：不当成归档，停下。
+    let r = save(json!({"items": [{"id": LATER, "base_revision": 1}]})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    let e: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(e["code"], "file_changed", "{e}");
+
+    // 什么都没改。
+    let r = save(json!({"items": [
+        {"id": LATER, "base_revision": 1},
+        {"id": added, "base_revision": 1},
+        {"id": OLD, "base_revision": 2},
+    ]}))
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // 归档一条：文件里没有了，索引里是归档。
+    let r = save(json!({
+        "items": [{"id": added, "base_revision": 1}, {"id": LATER, "base_revision": 1}],
+        "archive": [{"id": OLD, "base_revision": 2}],
+    }))
+    .await;
+    let d = ok(&r);
+    assert_eq!(d["archived"], json!([OLD]));
+    assert!(!head_text(&f, path).unwrap().contains("旧的发布日历"));
+    assert_eq!(
+        f.store.get_item(OLD).await.unwrap().unwrap().status,
+        "archived"
+    );
+
+    // 请求本身不对：一条写了两次、原有的给类型、只给 id 不给版本号、不是条目文件。
+    for bad in [
+        json!({"items": [{"id": LATER, "base_revision": 1}], "archive": [{"id": LATER, "base_revision": 1}]}),
+        json!({"items": [{"id": LATER, "base_revision": 1, "kind": "fact"}]}),
+        json!({"items": [{"id": LATER}]}),
+        json!({"items": [{"title": "没有类型的新条目"}], "archive": []}),
+        json!({"items": [], "extra": 1}),
+    ] {
+        let r = save(bad.clone()).await;
+        assert!(
+            r.status == StatusCode::BAD_REQUEST
+                || r.status == StatusCode::CONFLICT
+                || r.status == StatusCode::UNPROCESSABLE_ENTITY,
+            "{bad}: {}",
+            r.status
+        );
+    }
+    let r = post(
+        &f,
+        &format!("/api/files/{}", url_path("teams.yaml")),
+        json!({"items": []}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // 新文件：写一页，再整页归档，文件删掉。
+    let fresh = "role-macro/新页.md";
+    let furl = format!("/api/files/{}", url_path(fresh));
+    let r = post(
+        &f,
+        &furl,
+        json!({"items": [{"kind": "fact", "title": "第一条", "body": "从头写的。"}]}),
+    )
+    .await;
+    let d = ok(&r);
+    let first = d["items"][0]["id"].as_str().unwrap().to_owned();
+    assert!(head_text(&f, fresh).unwrap().contains("## 第一条"));
+    let r = post(
+        &f,
+        &furl,
+        json!({"items": [], "archive": [{"id": first, "base_revision": 1}]}),
+    )
+    .await;
+    ok(&r);
+    assert_eq!(head_text(&f, fresh), None);
+
+    // 只挪位置：没有变更序号，索引到的提交变了，服务也跟上（文件页读新的提交）。
+    let r = save(
+        json!({"items": [{"id": LATER, "base_revision": 1}, {"id": added, "base_revision": 1}]}),
+    )
+    .await;
+    let d = ok(&r);
+    assert_eq!(d["moved"], true);
+    assert!(f.live.refresh().await.unwrap().is_some());
+    let page = get(&f, &url).await;
+    assert_eq!(page["commit"], d["commit"]);
+    assert_eq!(page["items"][0]["id"], LATER);
+    assert_eq!(page["items"][0]["revision"], 1);
+
+    // agent 的令牌不能整页保存。
+    let r = send(
+        &f.app,
+        "POST",
+        &url,
+        Some(&f.agent_secret),
+        Some(json!({"items": []})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}

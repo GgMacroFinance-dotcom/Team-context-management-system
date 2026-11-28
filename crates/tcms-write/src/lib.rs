@@ -8,6 +8,7 @@
 //!   [`used_candidates`]：最近用得多的岗位、团队、项目条目。
 //! - [`proposal_diff`]：给审核的人看批准以后差在哪里。
 //! - [`edit_item`]：人在审核页里改单条的纯文本，和批准排在同一个提交队列里。
+//! - [`save_file`]：人在编辑器里整页保存一个文件（加条目、归档、排顺序、改几条），也排在这个队里。
 //! - [`sync`]：和上下文仓库的远端同步（拉、索引、推）。批准和改单条配了远端时也会先拉、后推。
 //!   拉下来的新条目没有 id 时补上（[`assign_since`]）。
 //! - [`assign_all`]：`tcms assign-ids`，给整个仓库里没有 id 的条目补 id。
@@ -20,6 +21,7 @@ mod ids;
 mod promote;
 mod propose;
 mod review;
+mod save_file;
 mod sync;
 
 pub use accept::{AcceptOptions, Accepted, WriteError, accept, default_path, reject};
@@ -35,4 +37,5 @@ pub use propose::{
     Draft, MAX_OPEN_PER_AGENT, Proposal, ProposeArgs, ProposeError, item_id_of, propose, reach,
 };
 pub use review::{DiffLine, diff, item_text, proposal_diff};
+pub use save_file::{PageItem, PageSave, PageSaved, save_file};
 pub use sync::{RemoteReport, sync};

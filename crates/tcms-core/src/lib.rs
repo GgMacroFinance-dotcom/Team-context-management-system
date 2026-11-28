@@ -6,7 +6,7 @@ pub mod model;
 pub mod redact;
 pub mod teams;
 
-pub use edit::{Edit, EditError, ItemText, normalize_body, normalize_title};
+pub use edit::{Block, Edit, EditError, ItemText, normalize_body, normalize_title};
 pub use format::{
     FileDefaults, ParsedFile, ParsedItem, Warning, assign_ids, clean_export_name, parse_file,
     scope_of_path,

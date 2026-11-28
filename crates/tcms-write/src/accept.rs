@@ -65,6 +65,9 @@ pub enum WriteError {
     },
     #[error("条目 {0} 已经不在了（归档或被取代了），这条提议只能拒绝")]
     TargetGone(String),
+    /// 整页保存时，文件里多了打开时没有的条目（别人加的）。
+    #[error("{path} 在你打开以后多了条目（{items}），重新打开这个文件再改")]
+    FileChanged { path: String, items: String },
     #[error("{0}")]
     Invalid(String),
     #[error(transparent)]
