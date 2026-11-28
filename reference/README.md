@@ -17,13 +17,13 @@ git submodule update --init --depth 1                               # 全部拉�
 
 | 目录 | 上游 | 许可证 | 看什么 |
 | --- | --- | --- | --- |
-| `affine` | toeverything/AFFiNE | 主体 MIT；`packages/backend`、`packages/common/native` 是 AFFiNE 企业版许可 | 工作区、文档、数据库视图的产品形态；Yjs 文档结构；以后和 AFFiNE 同步的接口 |
-| `blocksuite` | toeverything/blocksuite | MPL-2.0 | 块模型、块的 schema、文档快照格式（同步时“一条对应一个块”的参考） |
+| `affine` | toeverything/AFFiNE | 主体 MIT；`packages/backend`、`packages/common/native` 是 AFFiNE 企业版许可 | 工作区、文档、数据库视图的产品形态；Yjs 文档结构；自己做编辑器时参考它的前端（MIT 部分） |
+| `blocksuite` | toeverything/blocksuite | MPL-2.0 | 块模型、块的 schema、文档快照格式，自己做编辑器时的主要参考（MPL-2.0，只看设计不复制） |
 | `octobase` | toeverything/OctoBase | AGPL-3.0 | 本地优先的存储和同步思路（Rust） |
 | `affine-design` | toeverything/design | MPL-2.0 | 审核页的样式参考 |
 | `affine-docker` | toeverything/docker | 未识别 | 自托管部署方式 |
 | `affine-workers` | toeverything/affine-workers | 未识别 | 边缘节点上的辅助服务 |
-| `affine-reader` | toeverything/affine-reader | 未识别 | 在 AFFiNE 之外读取 AFFiNE 文档：和 AFFiNE 同步时最直接的参考 |
+| `affine-reader` | toeverything/affine-reader | 未识别 | 在 AFFiNE 之外读取 AFFiNE 文档（2026-11-28 起不再和 AFFiNE 同步，留着备查） |
 | `notesuite` | toeverything/notesuite | 未识别 | 基于 BlockSuite 的轻量笔记应用 |
 | `collaboration-room` | toeverything/collaboration-room | MPL-2.0 | 多人实时协作的服务端 |
 | `affine-i18n-resources` | toeverything/AFFiNE-i18n-resources | 未识别 | 多语言资源的组织方式 |

@@ -106,22 +106,9 @@ pub(crate) fn author_for(state: &AppState, who: &Reviewer) -> Author {
     }
 }
 
-/// 登录的是谁；`affine` 是审核页要不要显示“和 AFFiNE 同步”（这个服务在跟着同步，或者接上过范围）。
-pub(crate) async fn me(
-    State(state): State<AppState>,
-    Extension(who): Extension<Reviewer>,
-) -> ApiResult {
-    let affine = state.affine.is_some()
-        || !state
-            .live
-            .store()
-            .affine_scopes()
-            .await
-            .map_err(store_error)?
-            .is_empty();
-    Ok(Json(
-        json!({"name": who.name, "token_id": who.token_id, "affine": affine}),
-    ))
+/// 登录的是谁。
+pub(crate) async fn me(Extension(who): Extension<Reviewer>) -> ApiResult {
+    Ok(Json(json!({"name": who.name, "token_id": who.token_id})))
 }
 
 /// 和远端同步的情况：配的哪个远端、最近一次的结果、合并不了时怎么合并。`now_ms` 是服务器现在的时间，
@@ -246,13 +233,8 @@ pub(crate) async fn proposal(State(state): State<AppState>, Path(id): Path<Strin
         }
         _ => None,
     };
-    // 在 AFFiNE 里显示成的评论（`docs/affine-sync.md` 7.6）：人在那里的回复列在这里。
-    let affine = store.affine_comment(&p.id).await.map_err(store_error)?.map(
-        |c| json!({"path": c.path, "doc_id": c.doc_id, "closed": c.closed, "replies": c.replies}),
-    );
     Ok(Json(json!({
         "proposal": p,
-        "affine": affine,
         "promotion": promotion,
         "current": current.as_ref().map(item_brief),
         "stale": stale,

@@ -46,13 +46,6 @@ services:
       TCMS_SYNC_SECS: ${TCMS_SYNC_SECS:-60}
       # 可选：远端推送通知的密钥，配了以后推上去马上同步（POST /hooks/push）。
       TCMS_WEBHOOK_SECRET: ${TCMS_WEBHOOK_SECRET:-}
-      # 可选：和 AFFiNE 同步（docs/affine-sync.md 7.4）。设了 TCMS_AFFINE_WORKSPACE 才一直跟着同步。
-      TCMS_AFFINE_URL: ${TCMS_AFFINE_URL:-}
-      TCMS_AFFINE_EMAIL: ${TCMS_AFFINE_EMAIL:-}
-      TCMS_AFFINE_PASSWORD: ${TCMS_AFFINE_PASSWORD:-}
-      TCMS_AFFINE_WORKSPACE: ${TCMS_AFFINE_WORKSPACE:-}
-      # 可选：审核页对外的地址，写进 AFFiNE 评论里的链接（docs/affine-sync.md 7.6）。
-      TCMS_PUBLIC_URL: ${TCMS_PUBLIC_URL:-}
     depends_on:
       postgres:
         condition: service_healthy
