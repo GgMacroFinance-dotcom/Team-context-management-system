@@ -9,7 +9,7 @@
 - **能做，但是是另一个产品的规模。** 第一版（网页版能登录、建工作区、多人实时写文档、传图片和附件、邀请成员）约 12 到 16 个 PR、两位工程师加 Claude 约 3 个月；评论、历史、公开分享、检索再加 1 到 2 个月。之后每次 AFFiNE 前端升级都要跟。
 - **前端要的接口比看上去少。** 前端一共有 187 个 GraphQL 操作，但服务端在 `serverConfig.features` 里可以说自己没有 AI、付费、检索、OAuth、评论这些功能，前端就不显示、不调用。去掉 AI（39 个）、付费和许可证（24）、管理后台（26）、日历（9）、MCP 凭据（4）以后，第一版要做的约 35 到 45 个。同步协议是 socket.io 上的 14 个事件，A2 和甲的 K3、K4 已经从客户端那一侧实现过一遍（`affine-sync-client`），对着真 AFFiNE 测过。
 - **最大的不确定在许可和条款，不在技术。** 只照 MIT 的客户端反推接口是可以的，但：AFFiNE 是否允许第三方服务端接它的前端、“AFFiNE”这个名字能不能用在我们的服务端上，要先问清楚。维护者如果能从 AFFiNE 拿到企业版服务端代码的书面重新授权，乙会便宜很多（第 7 节第 2 条）。
-- **建议：先做 S0（一周左右）**：把许可和条款问清楚，搭好“AFFiNE 原版网页版连我们服务端”的端到端测试架子；S0 做完再决定做不做 S1 以后。
+- **建议：先做 S0（一周左右）**（技术那一半 2026-11-28 做完，见第 8 节）：把许可和条款问清楚，搭好“AFFiNE 原版网页版连我们服务端”的端到端测试架子；S0 做完再决定做不做 S1 以后。
 
 ## 2. 前端要服务端做什么（从 MIT 的客户端代码数出来的）
 
@@ -28,6 +28,8 @@
 | 头像、链接预览等 | 账号设置、书签块 | 头像要，链接预览不要 |
 
 ### 2.2 同步：socket.io 上的 14 个事件
+
+> S0 实测补充：除了这 14 个 `space:*`，同一条 socket.io 连接上还有一套 `realtime:*` 的请求和订阅（工作区权限、成员、配额、邀请链接等），当初只数了 `space:*`，漏了。见第 8.3 节。
 
 `packages/common/nbstore/src/impls/cloud/socket.ts` 和 `doc.ts`、`awareness.ts` 里用到的：
 
@@ -83,7 +85,7 @@
 | 步 | 内容 | 验收 | 估计 |
 | --- | --- | --- | --- |
 | S0 | 问清许可和条款（第 7 节第 1、2 条）；决定放哪个仓库；搭端到端测试架子：钉一个 AFFiNE 版本的网页版静态文件，无头浏览器连一个服务端跑登录到写字的流程，先对着官方镜像跑通；在网页版上点一遍第一版的流程，记下真实请求的列表 | 架子对着官方 AFFiNE 跑通；第一版要做的接口列表定下来 | 1 到 2 个 PR，1 周 |
-| S1 | 服务端外壳：静态文件、`/info`、`serverConfig`、邮箱密码登录、会话、当前用户；PostgreSQL 的表和迁移 | 网页版打开我们的服务端，能登录、看到空的工作区列表 | 2 到 3 个 PR，2 周 |
+| S1 | 服务端外壳：静态文件、`/info`、`serverConfig`、邮箱密码登录、会话、当前用户、`realtime:*` 通道里账号和工作区权限那几个（第 8.3 节）；PostgreSQL 的表和迁移 | 网页版打开我们的服务端，能登录、看到空的工作区列表 | 2 到 3 个 PR，2 周 |
 | S2 | 工作区和同步：建、列、删工作区；同步网关 14 个事件里的 12 个（不含协议 2 的两个）；文档存储；awareness | `affine-sync-client` 的测试对着我们的服务端全过；网页版里建文档、写字，两个标签页互相看到；重启服务端数据还在 | 3 到 4 个 PR，3 到 4 周 |
 | S3 | 附件：磁盘和 S3、分片上传、清单、配额 | 网页版里插图片、附件，刷新以后还在；超过配额时网页版提示 | 2 个 PR，1.5 周 |
 | S4 | 成员和权限：邀请链接、接受邀请、角色、离开工作区；可选的邮件 | 第二个账号接受邀请后能读写；只读成员写不进去（服务端拒绝） | 2 到 3 个 PR，2 周 |
@@ -103,7 +105,7 @@ S1 到 S4 是第一版（约 3 个月），S5、S6 再 1 到 2 个月。每次 A
 
 - **前端升级。** 同步协议和 GraphQL 都是 AFFiNE 客户端自己用的，没有承诺对外稳定（`affine-sync-client` 的文档里也写了）。每升一次版本都可能多出要做的接口或改字段。办法：钉版本，升级前跑端到端测试；只在测过的版本范围里报兼容。
 - **前端对服务端的隐含假设。** 比如错误名（`DOC_NOT_FOUND`、`SPACE_ACCESS_DENIED`）、权限代数、时间戳的单位，只能从客户端代码和实测里找，读不到服务端的实现。A2 和 K3、K4 已经踩过几个（`affine-sync.md` 7.2），会更多。
-- **工作量比估的大。** 上面按名字估的接口数可能偏少；S0 定了真实列表再重估一次。
+- **工作量比估的大。** 上面按名字估的接口数可能偏少；S0 实测见第 8 节：GraphQL 比估的少，但多出一套 `realtime:*` 通道。
 - **和 TCMS 的关系。** 做成以后 TCMS 可以不再单独跑一个官方 AFFiNE，改连我们的服务端；也可能出现两边行为不一样（同一个文档在官方 AFFiNE 和我们服务端上表现不同）。
 
 ## 7. 要维护者定的事
@@ -113,3 +115,79 @@ S1 到 S4 是第一版（约 3 个月），S5、S6 再 1 到 2 个月。每次 A
 3. **放哪个仓库。** 甲放在 TCMS 仓库里，因为它是 TCMS 的依赖。乙是一个独立的产品，推荐**新建一个仓库**（MIT），把甲的 `affine-doc`、`affine-sync-client`、`affine-store` 连历史一起拆过去，TCMS 改成依赖它们；新建仓库要你同意。
 4. **第一版的范围。** 推荐第 4 节的 S1 到 S4（网页版能登录、多人写文档、附件、邀请）。要不要把评论（S5）提到第一版：TCMS 的提议现在是用 AFFiNE 的评论显示的（A4），如果 TCMS 要改连我们的服务端，评论就得在第一版里。
 5. **数据库。** 推荐和 I.P.、TCMS 共用一个 PostgreSQL，单独一个 schema `affine`，和现在的做法一致。
+
+## 8. S0：端到端测试架子和实测的请求（2026-11-28）
+
+维护者 2026-11-28 在卡片上选了“现在开始 S0 的测试架子”。第 7 节第 1、2 条（问 AFFiNE）维护者在另外问；这一节只是技术那一半。
+
+### 8.1 架子
+
+放在 `scripts/affine-web/`，和 `scripts/review-walk.js` 一样用 Node 加 Playwright，不进 Cargo、不进 CI（CI 里没有 AFFiNE）：
+
+- `start-affine.sh`：在 Docker 里起官方 AFFiNE `0.27.5-beta.3`（加 `pgvector/pgvector:pg16`、`redis:7`），建管理员账号。邮箱和密码从环境变量 `AFFINE_TEST_EMAIL`、`AFFINE_TEST_PASSWORD` 来，和 `affine-sync-client` 的测试用同一组。
+- `proxy.js`：录请求的反向代理，夹在浏览器和服务端中间，每秒把“请求 → 次数”写进一个 JSON。HTTP 记方法和路径，GraphQL 记操作名，socket.io 解 WebSocket 帧记事件名，`realtime:*` 再记 `op`。
+- `flow.js`：无头浏览器打开服务端自己发的网页版，点第一版要的流程。网页版现在用的是官方镜像里的那份（版本跟着镜像钉死）；S1 起我们的服务端以后，把同一份静态文件取出来由我们的服务端发，`flow.js` 不用改，换一个地址跑。
+
+```sh
+AFFINE_TEST_EMAIL=admin@tcms.test AFFINE_TEST_PASSWORD=... scripts/affine-web/start-affine.sh
+node scripts/affine-web/proxy.js 3011 http://127.0.0.1:3010 requests.json &
+AFFINE_TEST_EMAIL=admin@tcms.test AFFINE_TEST_PASSWORD=... node scripts/affine-web/flow.js http://127.0.0.1:3011
+```
+
+### 8.2 流程和结果
+
+2026-11-28 在开发机上对着 Docker 里的官方 AFFiNE `0.27.5-beta.3`、隔着 `proxy.js` 连跑两次，结果一样：
+
+| 步 | 结果 |
+| --- | --- |
+| 登录（邮箱、密码） | 过 |
+| 建工作区 | 过 |
+| 新建文档、写标题和一段字 | 过 |
+| 另一个客户端（另一个浏览器上下文、重新登录）从“全部文档”点进去，看到第一段，再写一段；第一个客户端看到 | 过 |
+| 插图片（粘贴一张 PNG） | 过 |
+| 刷新以后字和图都还在 | 过 |
+| 打开工作区设置的成员页 | 过 |
+| 发邮件邀请 | **官方服务端没跑通**：服务端日志报 `invite subject hash salt is required`，按钮一直转圈。请求（`inviteByEmails`）发出去了、录下来了。脚本里记成已知问题 |
+| 生成邀请链接 | 过 |
+
+踩到的两个网页版自己的问题（和服务端无关，脚本里绕开了）：同一个浏览器上下文里新开标签页、直接打开文档地址，网页版会崩（`Cannot read properties of undefined (reading 'openOptions')`），所以第二个客户端用另一个浏览器上下文；斜杠菜单的“图片”在无头浏览器里不弹选文件的框，改成粘贴。
+
+还没点的（第一版要，但这次的流程没覆盖）：退出登录、第二个账号接受邀请后读写、改成员角色、删文档、附件（非图片）、改密码。S4 前补进 `flow.js`。
+
+### 8.3 网页版真正发出的请求
+
+上面的流程连跑两遍录到的（静态文件不算）。
+
+**HTTP（不含 GraphQL）**：`/api/auth/preflight`、`/api/auth/sign-in`、`/api/auth/session`、`/api/auth/methods`；`/api/workspaces/:id/docs/:docId`；`/api/workspaces/:id/blob-manifest/v1`（新工作区还没有附件时回 404，网页版照常往下走）；`/api/workspaces/:id/blobs/v1/:key`；socket.io 的握手（先 polling 再升级成 WebSocket）。和第 2.1 节估的一致，`/info` 这次没调。
+
+**GraphQL：12 个操作**
+
+| 操作 | 用在哪 | 第一版 |
+| --- | --- | --- |
+| `serverConfig` | 打开网页版、每次换页 | 要（S1） |
+| `getCurrentUser` | 登录以后 | 要（S1） |
+| `getWorkspaces` | 工作区列表 | 要（S2） |
+| `createWorkspace` | 建工作区 | 要（S2） |
+| `getPublicUserById` | 显示文档的作者、成员 | 要（S2） |
+| `getDocRolePermissions` | 打开文档时问自己对这篇的权限 | 要（S2） |
+| `workspaceBlobQuota`、`createBlobUpload`、`setBlob` | 传附件：先问配额，再申请上传，再传；跑一遍插一张图三个各约 20 次，为什么这么多还没查 | 要（S3） |
+| `inviteByEmails` | 发邮件邀请 | 要（S4） |
+| `createInviteLink` | 生成邀请链接 | 要（S4） |
+| `listComments` | 打开文档时列评论 | 官方服务端报了 `Comment` 才调；我们第一版不报，就不会调（S5） |
+
+比第 2.3 节按名字估的 35 到 45 个少得多。这只是这条流程用到的；8.2 里还没点的那些、账号设置页，还会多出一些，S4 前补齐流程再数一次。
+
+**socket.io 的 `space:*`**：`join-batch`、`leave-batch`、`load-doc`、`push-doc-update`、`load-doc-timestamps`、`update-awareness`、`load-awarenesses`，服务端推 `broadcast-doc-updates`、`broadcast-doc-invalidation`、`broadcast-awareness-update`、`collect-awareness`。和第 2.2 节一致；`space:delete-doc` 这次没删文档所以没出现。
+
+**socket.io 的 `realtime:*`（第 2.2 节漏了）**：前端在 `packages/common/nbstore/src/realtime/manager.ts` 和 `impls/cloud/socket.ts`（MIT）。三种消息：
+
+- `realtime:request`，带 `op` 和 `input`，要回执，是一问一答。这次出现的 `op`：`user.profile.get`、`workspace.access.get`、`workspace.config.get`、`workspace.quota-state.get`、`workspace.members.get`、`workspace.invite-link.get`、`doc.grants.get`、`doc.share-state.get`。
+- `realtime:subscribe` / `realtime:unsubscribe`：订阅上面每个 `*.get` 对应的 `*.changed`。
+- 服务端推 `realtime:event`：这次收到 `workspace.access.changed`、`workspace.config.changed`、`workspace.quota-state.changed`。
+
+前端代码里还有 `user.settings.*`、`user.quota-state.*`、`user.profile.changed`、`workspace.embedding.progress.*`，这次的流程没用到。`workspace.access.get` 和 `workspace.quota-state.get` 调得很勤（跑一遍各约 85 到 100 次，服务端还推回差不多一样多的 `*.changed`），服务端要便宜地回。看起来网页版拿它替掉了原来的一部分 GraphQL 查询（权限、成员、配额），所以 GraphQL 数少了、这边多了。没有这套通道网页版多半打不开工作区（猜的，没试过），放进 S1（账号、工作区权限）和 S2、S4（成员、邀请链接、文档权限、分享状态）。
+
+### 8.4 对第 4 节估计的影响
+
+接口的总量和原来估的差不多：GraphQL 少了一大半，多出 `realtime:*` 约 8 问 8 订阅，字段要照前端代码写。S1 到 S4 的估计先不改；S4 前把 8.2 里没点的流程补上再数一次。下一步仍然等第 7 节第 1、2 条的答复，再决定做不做 S1。
+
