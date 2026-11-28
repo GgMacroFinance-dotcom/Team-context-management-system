@@ -158,6 +158,11 @@ export class UnsupportedError extends Error {
   }
 }
 
+/** 只读 Markdown，不检查表示不了的写法（调用的人先查过 `unsupported`）。粘贴用。 */
+export function parseMarkdown(markdown: string): Node {
+  return parser.parse(markdown);
+}
+
 /** 正文 → 编辑器文档。有表示不了的写法时报 [`UnsupportedError`]。 */
 export function toDoc(markdown: string): Node {
   const what = unsupported(markdown);

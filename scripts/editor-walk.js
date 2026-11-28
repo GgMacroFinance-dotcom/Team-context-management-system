@@ -1,5 +1,5 @@
 // 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条、用 Markdown 快捷输入加块、
-// 勾待办、撤销、保存成提交；别人先改了时停下、两边都列出来。
+// 勾待办、撤销、保存成提交；别人先改了时停下、两边都列出来；粘贴网页、代码编辑器里的 Markdown、纯文本，复制出来是 Markdown。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/editor-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -127,6 +127,56 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
 
   // 有表格的那条不给改。
   check(await section('ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG').getByRole('button', { name: '改这一条' }).count() === 0, '有表格的那条不给改');
+
+  // 粘贴：网页、代码编辑器复制的 Markdown（HTML 只是上了色）、纯文本 Markdown。
+  const paste = (id, data) => editor(id).evaluate((el, d) => {
+    const dt = new DataTransfer();
+    for (const [type, value] of Object.entries(d)) dt.setData(type, value);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, data);
+  await section(RULE).getByRole('button', { name: '改这一条' }).click();
+  // 最后一块是待办列表：回车两次出到列表外面。
+  await toEnd(RULE);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter');
+  await paste(RULE, {
+    'text/plain': '网页标题 一段粗 网页待办 x = 1 表里的字',
+    'text/html': '<meta charset="utf-8"><h1>网页标题</h1><p>一段<b>粗</b></p><ul class="contains-task-list"><li class="task-list-item"><input type="checkbox" checked disabled> 网页待办</li></ul><pre><code class="language-py">x = 1</code></pre><table><tr><td>表里的字</td></tr></table>',
+  });
+  check(await editor(RULE).locator('h3', { hasText: '网页标题' }).count() === 1, '粘贴网页：一级标题降成三级');
+  check(await editor(RULE).locator('strong', { hasText: '粗' }).count() === 1, '粘贴网页：粗体');
+  check(await editor(RULE).locator('li[data-checked=true]', { hasText: '网页待办' }).count() === 1, '粘贴网页：带勾选框的列表项是勾了的待办');
+  check(await editor(RULE).locator('pre[data-params=py]').count() === 1, '粘贴网页：代码块带上语言');
+  check((await editor(RULE).textContent()).includes('表里的字'), '粘贴网页：表格放不进来，里面的字留下');
+  await toEnd(RULE);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter');
+  await paste(RULE, {
+    'text/plain': '### 从编辑器来\n\n- 甲\n- 乙',
+    'text/html': '<meta charset="utf-8"><div style="color: #d4d4d4;"><div><span style="color: #569cd6;">### 从编辑器来</span></div><br><div><span>- 甲</span></div><div><span>- 乙</span></div></div>',
+  });
+  check(await editor(RULE).locator('h3', { hasText: '从编辑器来' }).count() === 1, '粘贴代码编辑器里的 Markdown：照 Markdown 读');
+  check(await editor(RULE).locator('li', { hasText: '乙' }).count() === 1, '粘贴代码编辑器里的 Markdown：列表');
+  await toEnd(RULE);
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Enter');
+  await paste(RULE, { 'text/plain': '只有纯文本的**粗体**' });
+  check(await editor(RULE).locator('strong', { hasText: '粗体' }).count() === 1, '粘贴纯文本：当 Markdown 读');
+  // 复制出来是 Markdown。
+  await editor(RULE).click();
+  await page.keyboard.press('Control+a');
+  const copied = await editor(RULE).evaluate((el) => {
+    const dt = new DataTransfer();
+    el.dispatchEvent(new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true }));
+    return dt.getData('text/plain');
+  });
+  check(copied.includes('### 网页标题') && copied.includes('- [x] 网页待办') && copied.includes('```py\nx = 1\n```'), '复制出来是规范写法的 Markdown');
+  await section(RULE).getByRole('button', { name: '保存' }).click();
+  check(await saved('已保存「同比怎么算」：第 4 版'), '粘贴以后保存成第 4 版');
+  const pasted = fileText();
+  check(pasted.includes('### 网页标题\n\n一段**粗**\n\n- [x] 网页待办\n\n```py\nx = 1\n```'), '文件里是粘进来的块');
+  check(pasted.includes('### 从编辑器来\n\n- 甲\n- 乙') && pasted.includes('只有纯文本的**粗体**'), '文件里有粘进来的 Markdown');
+  await shot('03-pasted');
 
   check(errors.length === 0, `控制台没有报错${errors.length ? '：' + errors.join('；') : ''}`);
   await browser.close();
