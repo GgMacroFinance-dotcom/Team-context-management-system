@@ -1,0 +1,21 @@
+{
+  "name": "tcms-editor",
+  "private": true,
+  "description": "TCMS 的编辑器（docs/editor.md）",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "bench": "node bench/markdown.ts"
+  },
+  "dependencies": {
+    "markdown-it": "15.0.3",
+    "prosemirror-markdown": "1.14.0",
+    "prosemirror-model": "1.25.13"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}

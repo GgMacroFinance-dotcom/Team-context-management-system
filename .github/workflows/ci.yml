@@ -48,3 +48,22 @@ jobs:
           ./target/release/tcms bench index --check
           ./target/release/tcms bench read --check
           ./target/release/tcms bench serve --check
+
+  # 编辑器的前端（web/editor，docs/editor.md）：类型检查、Markdown 往返测试。
+  editor:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web/editor
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/editor/package-lock.json
+      - run: npm ci
+      - name: typecheck
+        run: npm run typecheck
+      - name: test
+        run: npm test

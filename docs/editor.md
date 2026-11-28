@@ -71,3 +71,15 @@
 4. **前端要不要引入构建。** 推荐引入（esbuild，打好的结果提交进仓库）。现在审核页是手写的 JS，不用构建；编辑器用 ProseMirror 绕不开打包。
 
 定了：编辑核心用 ProseMirror；第一版不做多人同时写（E5 放后面）；挂在审核页里；前端引入 esbuild，打好的结果提交进仓库。下一步做 E0。
+
+## 8. 进度
+
+### E0 第一半（2026-11-28）
+
+- `web/editor/`：TypeScript，不编译直接用 Node 22 跑（Node 22.18 起自带去掉类型的功能），类型检查用 `tsc --noEmit`。依赖锁死版本（`package-lock.json`）：`prosemirror-model` 1.25、`prosemirror-markdown` 1.14、`markdown-it` 15（都是 MIT；markdown-it 带进来的 `entities` 是 BSD-2-Clause，`argparse` 是 PSF-2.0，只给 markdown-it 的命令行用，不会打进网页）。开发用 `typescript` 7（Apache-2.0）、`@types/node`（MIT）。
+- `src/schema.ts`：第 2 节表里的块，图片、表格、提到别的条目到 E3。
+- `src/markdown.ts`：正文 ↔ 编辑器文档。规范写法写在 `toMarkdown` 上面：照规范写法写的正文读进来再写出去一字不差；别的写法（`*` 列表、缩进代码块、下划线标题、一二级标题……）变成规范写法，再来一遍不变，意思不变。表格、图片、HTML 认得出来（`unsupported`），这样的条目编辑器只读。软换行原样留着（prosemirror-markdown 默认换成空格，中文里会多出空格）。
+- 测试 `npm test`（30 个）：14 段规范写法一字不差、12 种别的写法换成规范写法、转义、待办、空正文、表示不了的写法。CI 加了 `editor` 这一项（类型检查、测试）。
+- 基准 `npm run bench`：100 条、共约 5 万字的正文，读进来再写回去，中位数约 18 毫秒、p95 约 29 毫秒（开发机，2026-11-28）。不进 CI 门槛。
+- esbuild 打包、服务端取文件的接口、编辑页只读显示，在 E0 的后一半。
+
