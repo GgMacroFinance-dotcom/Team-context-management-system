@@ -1,5 +1,5 @@
 // 打进审核页的入口（docs/editor.md 第 4 节）：esbuild 把它和依赖打成 crates/tcms-review/assets/editor/editor.js，
-// 网页上是全局的 `tcmsEditor`。E0 只读：把一条的正文显示成块；E1 起在这里加编辑。
+// 网页上是全局的 `tcmsEditor`：`showBody` 只读显示一条正文，`editBody` 打开来改（E1）。
 
 import { EditorState } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
@@ -30,3 +30,6 @@ export function showBody(el: HTMLElement, markdown: string): Shown {
   });
   return { ok: true, unsupported: [], destroy: () => view.destroy() };
 }
+
+export { editBody } from "./edit.ts";
+export type { CannotEdit, Editing } from "./edit.ts";

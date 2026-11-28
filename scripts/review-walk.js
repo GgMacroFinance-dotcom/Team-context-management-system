@@ -122,7 +122,10 @@ function check(cond, msg) { if (!cond) { throw new Error('没通过：' + msg); 
   await page.click('nav a[data-tab=items]');
   await page.waitForSelector('#scope');
   await page.selectOption('#scope', 'role:macro');
-  await page.waitForFunction(() => [...document.querySelectorAll('.list .row .title')].every((e) => e.closest('.row').textContent.includes('role:macro')));
+  await page.waitForFunction(() => {
+    const rows = [...document.querySelectorAll('.list .row .title')];
+    return rows.length > 0 && rows.every((e) => e.closest('.row').textContent.includes('role:macro'));
+  });
   const macro = await page.$$eval('.list .row .title', (els) => els.map((e) => e.textContent));
   check(macro.includes('宏观数据统一从 Finance Macro Data API 取'), `按范围 role:macro 浏览，能看到刚接受的：${macro.join('，')}`);
   await page.selectOption('#scope', '');
