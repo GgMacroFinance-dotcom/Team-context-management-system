@@ -4,52 +4,9 @@ import { test } from "node:test";
 
 import { splitBlock } from "prosemirror-commands";
 import { redo, undo } from "prosemirror-history";
-import { EditorState, TextSelection } from "prosemirror-state";
-import type { Command, Transaction } from "prosemirror-state";
 
-import { editPlugins, splitItem, toggleTask, toggleTaskItem } from "../src/commands.ts";
-import { toDoc, toMarkdown } from "../src/markdown.ts";
-
-/** 一个够输入规则用的假 view。 */
-class FakeView {
-  state: EditorState;
-  composing = false;
-  constructor(state: EditorState) {
-    this.state = state;
-  }
-  dispatch(tr: Transaction) {
-    this.state = this.state.apply(tr);
-  }
-  /** 一个字一个字地打：输入规则接住了就不再插入。 */
-  type(text: string) {
-    for (const ch of text) {
-      const { from, to } = this.state.selection;
-      const handled = this.state.plugins.some((p) =>
-        (p.props.handleTextInput as ((...a: unknown[]) => boolean) | undefined)?.call(p, this, from, to, ch, () => this.state.tr),
-      );
-      if (!handled) this.dispatch(this.state.tr.insertText(ch, from, to));
-    }
-  }
-  run(cmd: Command): boolean {
-    return cmd(this.state, (tr) => this.dispatch(tr));
-  }
-  get markdown(): string {
-    return toMarkdown(this.state.doc);
-  }
-}
-
-/** 打开一段正文，光标放在 `|` 的地方（`|` 不算正文）。没有 `|` 时放在最后。 */
-function open(md: string): FakeView {
-  // 先带着记号读一遍找光标的位置（U+2063，看不见的字），记号前面的位置和不带记号时一样。
-  const marked = toDoc(md.replace("|", "\u2063"));
-  const doc = toDoc(md.replace("|", ""));
-  let pos = doc.content.size - 1;
-  marked.descendants((node, p) => {
-    if (node.isText && node.text!.includes("\u2063")) pos = p + node.text!.indexOf("\u2063");
-  });
-  const state = EditorState.create({ doc, plugins: editPlugins() });
-  return new FakeView(state.apply(state.tr.setSelection(TextSelection.create(state.doc, pos))));
-}
+import { splitItem, toggleTask, toggleTaskItem } from "../src/commands.ts";
+import { open } from "./fake-view.ts";
 
 test("Markdown 快捷输入：块", () => {
   const cases: [string, string][] = [

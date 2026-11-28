@@ -32,4 +32,4 @@ export function showBody(el: HTMLElement, markdown: string): Shown {
 }
 
 export { editBody } from "./edit.ts";
-export type { CannotEdit, Editing } from "./edit.ts";
+export type { CannotEdit, EditOptions, Editing } from "./edit.ts";
