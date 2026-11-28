@@ -242,7 +242,7 @@ Edited-by: 王审核（tok_01JDX4...）
 
 ## 8. 以后自己做编辑器
 
-2026-11-28 维护者定不再接 AFFiNE，自己做人用的编辑器（`spec.md` 第 8 节），方案另写。之前和 AFFiNE 同步的 crate（`tcms-affine`、`affine-sync-client`）、AFFiNE 文档内核（`affine-doc`、`affine-store`）、它们的命令、基准和审核页里的那一页都删了，要看 git 历史（TCMS #21 到 #48）。
+2026-11-28 维护者定不再接 AFFiNE，自己做人用的编辑器（`spec.md` 第 8 节），方案见 [`editor.md`](editor.md)。之前和 AFFiNE 同步的 crate（`tcms-affine`、`affine-sync-client`）、AFFiNE 文档内核（`affine-doc`、`affine-store`）、它们的命令、基准和审核页里的那一页都删了，要看 git 历史（TCMS #21 到 #48）。
 
 ## 9. 依赖
 
