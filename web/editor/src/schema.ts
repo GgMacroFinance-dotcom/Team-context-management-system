@@ -1,0 +1,136 @@
+// 条目正文的块和行内样式（docs/editor.md 第 2 节）。
+//
+// 正文里不能有一级、二级标题（二级标题会切出新条目），所以标题只有三到六级。
+// 待办是列表项上的 `checked`：null 是普通列表项，true、false 是勾了、没勾的待办。
+// 表格、图片到 E3 才做；正文里有这些写法时，编辑器把这一条当只读（见 markdown.ts 的 unsupported）。
+
+import { Schema } from "prosemirror-model";
+
+export const MIN_HEADING = 3;
+export const MAX_HEADING = 6;
+
+export const schema = new Schema({
+  nodes: {
+    doc: { content: "block+" },
+
+    paragraph: {
+      content: "inline*",
+      group: "block",
+      parseDOM: [{ tag: "p" }],
+      toDOM: () => ["p", 0],
+    },
+
+    heading: {
+      attrs: { level: { default: MIN_HEADING } },
+      content: "inline*",
+      group: "block",
+      defining: true,
+      parseDOM: [3, 4, 5, 6].map((level) => ({ tag: `h${level}`, attrs: { level } })),
+      toDOM: (node) => [`h${node.attrs.level}`, 0],
+    },
+
+    blockquote: {
+      content: "block+",
+      group: "block",
+      defining: true,
+      parseDOM: [{ tag: "blockquote" }],
+      toDOM: () => ["blockquote", 0],
+    },
+
+    code_block: {
+      attrs: { params: { default: "" } },
+      content: "text*",
+      marks: "",
+      group: "block",
+      code: true,
+      defining: true,
+      parseDOM: [{ tag: "pre", preserveWhitespace: "full" }],
+      toDOM: (node) => [
+        "pre",
+        node.attrs.params ? { "data-params": node.attrs.params } : {},
+        ["code", 0],
+      ],
+    },
+
+    horizontal_rule: {
+      group: "block",
+      parseDOM: [{ tag: "hr" }],
+      toDOM: () => ["hr"],
+    },
+
+    bullet_list: {
+      attrs: { tight: { default: true } },
+      content: "list_item+",
+      group: "block",
+      parseDOM: [{ tag: "ul" }],
+      toDOM: () => ["ul", 0],
+    },
+
+    ordered_list: {
+      attrs: { order: { default: 1 }, tight: { default: true } },
+      content: "list_item+",
+      group: "block",
+      parseDOM: [
+        {
+          tag: "ol",
+          getAttrs: (dom) => ({ order: Number((dom as HTMLElement).getAttribute("start") ?? 1) }),
+        },
+      ],
+      toDOM: (node) => ["ol", node.attrs.order === 1 ? {} : { start: node.attrs.order }, 0],
+    },
+
+    list_item: {
+      attrs: { checked: { default: null } },
+      content: "block+",
+      defining: true,
+      parseDOM: [{ tag: "li" }],
+      toDOM: (node) =>
+        node.attrs.checked === null
+          ? ["li", 0]
+          : ["li", { "data-checked": String(node.attrs.checked) }, 0],
+    },
+
+    text: { group: "inline" },
+
+    hard_break: {
+      inline: true,
+      group: "inline",
+      selectable: false,
+      parseDOM: [{ tag: "br" }],
+      toDOM: () => ["br"],
+    },
+  },
+
+  marks: {
+    em: {
+      parseDOM: [{ tag: "i" }, { tag: "em" }],
+      toDOM: () => ["em"],
+    },
+    strong: {
+      parseDOM: [{ tag: "b" }, { tag: "strong" }],
+      toDOM: () => ["strong"],
+    },
+    strike: {
+      parseDOM: [{ tag: "s" }, { tag: "del" }],
+      toDOM: () => ["s"],
+    },
+    link: {
+      attrs: { href: {}, title: { default: null } },
+      inclusive: false,
+      parseDOM: [
+        {
+          tag: "a[href]",
+          getAttrs: (dom) => ({
+            href: (dom as HTMLElement).getAttribute("href"),
+            title: (dom as HTMLElement).getAttribute("title"),
+          }),
+        },
+      ],
+      toDOM: (mark) => ["a", { href: mark.attrs.href, title: mark.attrs.title }],
+    },
+    code: {
+      parseDOM: [{ tag: "code" }],
+      toDOM: () => ["code"],
+    },
+  },
+});

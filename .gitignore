@@ -3,3 +3,4 @@ target/
 *.db-*
 .env
 /tcms-demo/
+/web/editor/node_modules/
