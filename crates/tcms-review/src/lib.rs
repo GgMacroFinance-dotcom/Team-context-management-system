@@ -27,7 +27,7 @@ use axum::routing::{get, post};
 use http::{HeaderValue, StatusCode, header};
 use tcms_mcp::{Live, bearer};
 
-pub use collab::relay_bench;
+pub use collab::{persist_bench, relay_bench};
 pub use hooks::{MIN_SECRET_LEN, push_hook};
 pub use writer::{Contact, RemoteStatus, Writer};
 

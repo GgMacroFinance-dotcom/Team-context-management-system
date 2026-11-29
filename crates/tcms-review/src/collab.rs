@@ -13,10 +13,15 @@
 //!     和服务端的一样（他收全了所有改动）才提交，不一样就过一会儿再问。
 //!
 //!   所以提交的内容是那个人浏览器里转出来的 Markdown；能进房间的人本来就能改这一条，和“改单条”一样。
-//! - 写提交走写入线程的“改单条”（[`crate::Writer`]），带房间的版本号：别人在房间外面先改了（推送、批准提议、
-//!   命令行），就停下，告诉房间里的人（`stale`），不覆盖。提交者是最后改的那个人。
-//! - 房间放在内存里：没人了、也都写进去了才删。还有没写进去的改动时房间留着，下一个进来的人接着写。
-//!   服务重启会丢掉没写进去的（停手几秒就会写，丢的最多是最后几秒；以后放进 PostgreSQL）。
+//! - 写提交走写入线程的“改单条”（[`crate::Writer`]），带房间的版本号。提交者是最后改的那个人。
+//! - 房间外面先改了（推送、批准提议、命令行、审核页“改单条”）：定时看索引里这一条的版本号，
+//!   - 房间里没有没写进去的：让大家重新连上（原因码 4009），换成现在的版本；
+//!   - 有的话先不写，告诉大家（`stale`），等房间里的人决定：`overwrite` 看过现在的版本、用房间里的覆盖，
+//!     `discard` 丢掉房间里的、大家重新连上。写的时候才发现版本对不上的也一样。
+//! - 房间放在内存里：没人了、也都写进去了才删。有没写进去的改动时，最多每秒把整份 Yjs 文档存进 PostgreSQL
+//!   （`collab_rooms`），写进去了就删掉；服务重启以后有人进这一条时从存着的接着改（同一代，不用播种）。
+//! - 每份文档有个“代”（`epoch`），在 `joined` 里发给浏览器：断线重连时同一代就接着同步（断线期间打的补上），
+//!   换了一代（重新播种了）浏览器就换一份新的，免得内容重复。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -26,9 +31,9 @@ use axum::extract::ws::{Message as Ws, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, StatusCode, header};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tcms_store::Reviewer;
+use tcms_store::{CollabRoom, Reviewer};
 use tcms_write::ItemEdit;
 use tokio::sync::mpsc;
 use yrs::encoding::read::Cursor;
@@ -49,12 +54,18 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// 房间多久看一次要不要写提交。
 const TICK: Duration = Duration::from_millis(250);
+/// 有没写进去的改动时，最多隔多久存一次进 PostgreSQL（服务重启最多丢这么久的；浏览器手里的重连以后还会补上）。
+const PERSIST_EVERY: Duration = Duration::from_secs(1);
+/// 让浏览器重新连（换成现在的版本、丢掉房间里改的）时关连接的原因码。
+pub(crate) const CLOSE_RELOAD: u16 = 4009;
 
 /// 发给一个人的一条消息。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Frame {
     Binary(Vec<u8>),
     Text(String),
+    /// 关掉连接：原因码、说明。
+    Close(u16, String),
 }
 
 /// 房间里的一个人（一个连接）。
@@ -68,7 +79,7 @@ struct Peer {
 }
 
 /// 一条的内容：标题、正文、标签、复核日期（空字符串是不用复核）。
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     pub title: String,
     pub body: String,
@@ -133,6 +144,43 @@ pub(crate) enum Control {
     },
     /// 马上写提交（点了“改完了”），不等停手。
     Flush,
+    /// 房间外面先改了以后：看过现在的第 `revision` 版，用房间里的接着写（覆盖它）。
+    Overwrite { revision: i32 },
+    /// 房间外面先改了以后：丢掉房间里改的，大家重新连上、从现在的版本开始。
+    Discard,
+}
+
+/// 房间外面先改了这一条。
+#[derive(Debug, Clone, PartialEq)]
+enum Outside {
+    /// 写提交时版本号对不上，索引还没跟上：只知道现在是第几版（不一定知道）。
+    Pending(Option<i32>),
+    /// 索引里现在是第几版、是什么样。
+    Changed { revision: i32, snap: Snapshot },
+    /// 这一条不生效了（归档了，或者文件里没了）。
+    Gone,
+}
+
+impl Outside {
+    fn current(&self) -> Option<i32> {
+        match self {
+            Outside::Pending(c) => *c,
+            Outside::Changed { revision, .. } => Some(*revision),
+            Outside::Gone => None,
+        }
+    }
+
+    fn message(&self) -> Value {
+        json!({"type": "stale", "current": self.current(), "gone": *self == Outside::Gone})
+    }
+}
+
+/// 存进 PostgreSQL 的一步（定时任务做，不占着房间的锁）。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Persist {
+    Save(CollabRoom),
+    /// 都写进提交了：删掉存着的这一代。
+    Delete(i64),
 }
 
 /// 一个房间（一条）的状态。只算、只往各人的队列里放消息，不碰网络，单元测试直接调。
@@ -154,8 +202,19 @@ pub(crate) struct RoomState {
     /// 问了谁要 Markdown、什么时候问的。
     asked: Option<(u64, Instant)>,
     saving: bool,
-    /// 房间外面先改了，停下来：现在是第几版。
-    stale: Option<Option<i32>>,
+    /// 房间外面先改了，先不写，等房间里的人决定覆盖还是丢掉。
+    stale: Option<Outside>,
+    /// 这份 Yjs 文档的代：重新播种就换一个。浏览器断线重连时靠它判断手里那份能不能接着同步。
+    epoch: u64,
+    /// 让大家重新连了（换成现在的版本），这个房间不再用。
+    dead: bool,
+    /// 要让大家重新连，还没发：先删掉存着的（不然重新连上的人又从存着的接着改），再关连接。
+    closing: Option<String>,
+    /// 上次存进 PostgreSQL 以后又改了。
+    persist_needed: bool,
+    /// PostgreSQL 里存着这一代。
+    persisted: bool,
+    last_persist: Option<Instant>,
 }
 
 /// 状态向量要解出来比：编码里各个 client 的先后不一定一样，字节不同不等于状态不同。
@@ -183,16 +242,41 @@ impl RoomState {
             asked: None,
             saving: false,
             stale: None,
+            // 53 位的随机数（和 Yjs 的 client id 一样），存成 bigint、发成十六进制都不会出界。
+            epoch: ClientID::random().get(),
+            dead: false,
+            closing: None,
+            persist_needed: false,
+            persisted: false,
+            last_persist: None,
         }
+    }
+
+    /// 从 PostgreSQL 里存着的接着改（服务重启以后）：不用播种，算有没写进去的改动。读不出来时返回 `None`。
+    pub(crate) fn restore(item: &str, row: &CollabRoom) -> Option<Self> {
+        let snap: Snapshot = serde_json::from_value(row.snapshot.clone()).ok()?;
+        let update = Update::decode_v1(&row.state).ok()?;
+        let mut room = Self::new(item, row.revision, snap);
+        room.awareness
+            .doc()
+            .transact_mut()
+            .apply_update(update)
+            .ok()?;
+        room.epoch = u64::try_from(row.epoch).ok()?;
+        room.ready = true;
+        room.dirty = true;
+        room.persisted = true;
+        room.last_change = Instant::now();
+        Some(room)
     }
 
     pub(crate) fn revision(&self) -> i32 {
         self.revision
     }
 
-    /// 没人了，也没有要写的，可以删掉。
+    /// 没人了（或者让大家重新连了），也没有要写的，可以删掉。
     pub(crate) fn idle(&self) -> bool {
-        self.peers.is_empty() && !self.dirty && !self.saving
+        (self.peers.is_empty() || self.dead) && !self.dirty && !self.saving
     }
 
     fn send(&self, to: u64, f: Frame) {
@@ -226,7 +310,7 @@ impl RoomState {
         json!({
             "type": "joined", "item": self.item, "revision": self.revision, "title": self.snap.title,
             "body": self.snap.body, "tags": self.snap.tags, "review_by": self.snap.review_by,
-            "seed": seed, "ready": self.ready,
+            "seed": seed, "ready": self.ready, "epoch": format!("{:x}", self.epoch),
             "editors": self.peers.values().map(|p| p.who.name.clone()).collect::<Vec<_>>(),
         })
     }
@@ -274,8 +358,8 @@ impl RoomState {
             self.seeder = Some(id);
         }
         self.text(id, self.info(seed));
-        if let Some(s) = self.stale {
-            self.text(id, json!({"type": "stale", "current": s}));
+        if let Some(o) = &self.stale {
+            self.text(id, o.message());
         }
         if self.ready || seed {
             self.start_sync(id);
@@ -385,6 +469,7 @@ impl RoomState {
         // 播种不算改动。
         if self.seeder != Some(id) {
             self.dirty = true;
+            self.persist_needed = true;
             self.last_change = now;
             self.last_editor = Some(id);
         }
@@ -458,7 +543,112 @@ impl RoomState {
                 }
                 None
             }
+            Control::Overwrite { revision } => {
+                if let Some(Outside::Changed { revision: r, snap }) = &self.stale
+                    && *r == revision
+                {
+                    // 以现在的版本为底：提交时和它比，只写改了的字段。
+                    self.revision = revision;
+                    self.snap = snap.clone();
+                    self.stale = None;
+                    self.dirty = true;
+                    self.persist_needed = true;
+                    self.last_change = now.checked_sub(IDLE).unwrap_or(now);
+                    self.broadcast_text(json!({"type": "resumed", "revision": revision}));
+                }
+                None
+            }
+            Control::Discard => {
+                if self.stale.is_some() {
+                    self.reload("丢掉了房间里改的，换成现在的版本");
+                }
+                None
+            }
         }
+    }
+
+    /// 让大家重新连上（新的一代、从现在的版本播种）。这个房间不再用；定时任务先删掉存着的，再关连接（[`Self::send_closes`]）。
+    fn reload(&mut self, why: &str) {
+        self.closing = Some(why.to_owned());
+        self.dead = true;
+        self.dirty = false;
+        self.stale = None;
+        self.asked = None;
+    }
+
+    /// 定时看一下索引里这一条现在是第几版（`current`，没了是 `None`；`snap` 取现在的内容）：
+    /// 房间外面改过了，没有没写进去的就换成现在的版本；有的话停下，告诉大家，等他们决定。
+    pub(crate) fn observe(
+        &mut self,
+        current: Option<i32>,
+        snap: impl FnOnce() -> Option<Snapshot>,
+    ) {
+        if self.saving || self.dead {
+            return;
+        }
+        let outside = match current {
+            // 写进去以后索引还没跟上时，索引里的比房间的旧，不算。
+            Some(rev) if rev <= self.revision => return,
+            Some(rev) => match snap() {
+                Some(snap) => Outside::Changed {
+                    revision: rev,
+                    snap,
+                },
+                None => return,
+            },
+            None => Outside::Gone,
+        };
+        if !self.dirty {
+            self.reload("这一条在别处改了，换成现在的版本");
+            return;
+        }
+        if self.stale.as_ref() != Some(&outside) {
+            self.broadcast_text(outside.message());
+            self.stale = Some(outside);
+        }
+    }
+
+    /// 存着的删掉以后，让大家重新连。
+    pub(crate) fn send_closes(&mut self) {
+        if let Some(why) = self.closing.take() {
+            for p in self.peers.values() {
+                let _ = p.tx.send(Frame::Close(CLOSE_RELOAD, why.clone()));
+            }
+        }
+    }
+
+    /// 要不要存进 PostgreSQL：有没写进去的改动、隔了够久就存整份文档；都写进去了就删掉存着的。
+    pub(crate) fn persist(&mut self, now: Instant) -> Option<Persist> {
+        if self.dirty && !self.dead {
+            if !self.persist_needed
+                || !self.ready
+                || self
+                    .last_persist
+                    .is_some_and(|t| now.duration_since(t) < PERSIST_EVERY)
+            {
+                return None;
+            }
+            self.persist_needed = false;
+            self.persisted = true;
+            self.last_persist = Some(now);
+            let state = self
+                .awareness
+                .doc()
+                .transact()
+                .encode_state_as_update_v1(&StateVector::default());
+            return Some(Persist::Save(CollabRoom {
+                item_id: self.item.clone(),
+                epoch: self.epoch as i64,
+                revision: self.revision,
+                snapshot: serde_json::to_value(&self.snap).unwrap_or_default(),
+                state,
+            }));
+        }
+        if self.persisted && !self.saving {
+            self.persisted = false;
+            return Some(Persist::Delete(self.epoch as i64));
+        }
+        None
     }
 
     /// 定时看一下：停手够久了，问一个人要 Markdown。
@@ -508,8 +698,10 @@ impl RoomState {
                 }));
             }
             Saved::Stale { current } => {
-                self.stale = Some(current);
-                self.broadcast_text(json!({"type": "stale", "current": current}));
+                // 索引跟上以后（`observe`）换成知道现在内容的。
+                let o = Outside::Pending(current);
+                self.broadcast_text(o.message());
+                self.stale = Some(o);
             }
             Saved::Failed(message) => {
                 // 过一会儿再试。
@@ -533,25 +725,73 @@ impl Rooms {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// 取一条的房间，没有就建一个（同时起一个定时看要不要写提交的任务）。
-    /// 已有的房间里没人、改动都写进去了、版本号却落后了（房间外面改过），重新建一个。
-    fn room(self: &Arc<Self>, item: &str, revision: i32, snap: Snapshot) -> Arc<Mutex<RoomState>> {
-        let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = rooms.get(item) {
-            let g = r.lock().unwrap_or_else(|e| e.into_inner());
-            if !(g.idle() && g.revision() != revision) {
-                drop(g);
-                return r.clone();
+    /// 内存里还能用的房间。没人、改动都写进去了、版本号却落后了（房间外面改过）的，或者让大家重新连了的，不算。
+    fn existing(
+        rooms: &HashMap<String, Arc<Mutex<RoomState>>>,
+        item: &str,
+        revision: i32,
+    ) -> Option<Arc<Mutex<RoomState>>> {
+        let r = rooms.get(item)?;
+        let g = r.lock().unwrap_or_else(|e| e.into_inner());
+        (!(g.dead || (g.idle() && g.revision() != revision))).then(|| r.clone())
+    }
+
+    /// 取一条的房间。内存里没有时看 PostgreSQL 里有没有存着的（服务重启前没写进去的），没有就建一个空的；
+    /// 同时起一个定时任务：要不要写提交、索引里这一条变了没有、要不要存进 PostgreSQL。
+    async fn room(
+        self: &Arc<Self>,
+        state: &AppState,
+        item: &str,
+        revision: i32,
+        snap: Snapshot,
+    ) -> Arc<Mutex<RoomState>> {
+        {
+            let rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = Self::existing(&rooms, item, revision) {
+                return r;
             }
         }
-        let room = Arc::new(Mutex::new(RoomState::new(item, revision, snap)));
+        let stored = match state.live.store().load_collab_room(item).await {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("取存着的房间（{item}）时出错：{e}");
+                None
+            }
+        };
+        let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = Self::existing(&rooms, item, revision) {
+            return r;
+        }
+        let restored = stored.and_then(|row| {
+            let r = RoomState::restore(item, &row);
+            if r.is_none() {
+                eprintln!("存着的房间（{item}）读不出来，不用了");
+            }
+            r
+        });
+        let room = Arc::new(Mutex::new(
+            restored.unwrap_or_else(|| RoomState::new(item, revision, snap)),
+        ));
         rooms.insert(item.to_owned(), room.clone());
         tokio::spawn(ticker(
-            Arc::downgrade(self),
+            state.clone(),
             Arc::downgrade(&room),
             item.to_owned(),
         ));
         room
+    }
+
+    /// 文件页上用：这一条的房间里有谁、有没有没写进去的。
+    pub(crate) fn status(&self, item: &str) -> Option<(Vec<String>, bool)> {
+        let rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
+        let g = rooms.get(item)?.lock().unwrap_or_else(|e| e.into_inner());
+        if g.dead {
+            return None;
+        }
+        let mut names: Vec<String> = g.peers.values().map(|p| p.who.name.clone()).collect();
+        names.sort();
+        names.dedup();
+        Some((names, g.dirty))
     }
 
     /// 没人了、也都写进去了的房间删掉。
@@ -566,20 +806,54 @@ impl Rooms {
     }
 }
 
-async fn ticker(rooms: Weak<Rooms>, room: Weak<Mutex<RoomState>>, item: String) {
+async fn ticker(state: AppState, room: Weak<Mutex<RoomState>>, item: String) {
     loop {
         tokio::time::sleep(TICK).await;
-        let (Some(rooms), Some(room)) = (rooms.upgrade(), room.upgrade()) else {
+        let Some(room) = room.upgrade() else {
             return;
         };
-        let idle = {
+        let now = Instant::now();
+        let (op, idle) = {
+            let index = state.live.current();
+            let c = index.corpus().get(&item);
             let mut g = room.lock().unwrap_or_else(|e| e.into_inner());
-            g.tick(Instant::now());
-            g.idle()
+            g.tick(now);
+            g.observe(c.map(|c| c.revision), || c.map(snapshot_of));
+            (g.persist(now), g.idle())
         };
-        if idle {
-            rooms.drop_if_idle(&item, &room);
+        let store = state.live.store();
+        let r = match &op {
+            Some(Persist::Save(row)) => store.save_collab_room(row).await,
+            Some(Persist::Delete(epoch)) => store.delete_collab_room(&item, *epoch).await,
+            None => Ok(()),
+        };
+        {
+            let mut g = room.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = r {
+                eprintln!("房间（{item}）存进 PostgreSQL 时出错：{e}");
+                // 下次再存。
+                match op {
+                    Some(Persist::Save(_)) => g.persist_needed = true,
+                    Some(Persist::Delete(_)) => g.persisted = true,
+                    None => {}
+                }
+            }
+            if !g.persisted {
+                g.send_closes();
+            }
         }
+        if idle {
+            state.collab.drop_if_idle(&item, &room);
+        }
+    }
+}
+
+fn snapshot_of(c: &tcms_search::CorpusItem) -> Snapshot {
+    Snapshot {
+        title: c.title.clone(),
+        body: c.body.clone(),
+        tags: c.tags.clone(),
+        review_by: c.review_by.clone().unwrap_or_default(),
     }
 }
 
@@ -685,25 +959,18 @@ async fn run(state: AppState, item: String, mut s: WebSocket) {
     let (revision, snap) = {
         let index = state.live.current();
         match index.corpus().get(&item) {
-            Some(c) => (
-                c.revision,
-                Snapshot {
-                    title: c.title.clone(),
-                    body: c.body.clone(),
-                    tags: c.tags.clone(),
-                    review_by: c.review_by.clone().unwrap_or_default(),
-                },
-            ),
+            Some(c) => (c.revision, snapshot_of(c)),
             None => return close(s, 4004, "没有这一条（或者不是生效的）").await,
         }
     };
-    let room = state.collab.room(&item, revision, snap);
+    let room = state.collab.room(&state, &item, revision, snap).await;
     let id = state.collab.next_id();
     let (tx, mut rx) = mpsc::unbounded_channel();
     room.lock()
         .unwrap_or_else(|e| e.into_inner())
         .join(id, who, tx);
 
+    let mut closing = None;
     loop {
         tokio::select! {
             msg = s.recv() => {
@@ -745,6 +1012,10 @@ async fn run(state: AppState, item: String, mut s: WebSocket) {
                 let m = match frame {
                     Frame::Binary(b) => Ws::Binary(b.into()),
                     Frame::Text(t) => Ws::Text(t.into()),
+                    Frame::Close(code, why) => {
+                        closing = Some((code, why));
+                        break;
+                    }
                 };
                 if s.send(m).await.is_err() {
                     break;
@@ -754,6 +1025,9 @@ async fn run(state: AppState, item: String, mut s: WebSocket) {
     }
     room.lock().unwrap_or_else(|e| e.into_inner()).leave(id);
     state.collab.drop_if_idle(&item, &room);
+    if let Some((code, why)) = closing {
+        close(s, code, &why).await;
+    }
 }
 
 /// 基准用（`tcms bench serve`）：一个房间里 `peers` 个人，其中一个人接着一段 1 万字的正文一个字一个字地打 `updates` 次，
@@ -807,6 +1081,49 @@ pub fn relay_bench(peers: usize, updates: usize) -> Vec<Duration> {
     out
 }
 
+/// 基准用（`tcms bench serve`）：一个房间里接着一段 1 万字的正文打字，每打一个字存一次（编码整份文档、准备好存进
+/// PostgreSQL 的一行，不含写库），量 `times` 次。实际有改动时每秒最多存一次。
+pub fn persist_bench(times: usize) -> Vec<Duration> {
+    let mut room = RoomState::new("ctx_bench", 1, Snapshot::default());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    room.join(
+        0,
+        Reviewer {
+            token_id: "tok_0".into(),
+            name: "人0".into(),
+        },
+        tx,
+    );
+    let t0 = Instant::now();
+    room.control(0, Control::Seeded, t0);
+    let doc = Doc::new();
+    let text = doc.get_or_insert_text("t");
+    let mut out = Vec::with_capacity(times);
+    for i in 0..=times {
+        let before = doc.transact().state_vector();
+        let len = text.len(&doc.transact());
+        let s = if i == 0 {
+            "字".repeat(10_000)
+        } else {
+            "a".to_owned()
+        };
+        text.insert(&mut doc.transact_mut(), len, &s);
+        let u = doc.transact().encode_state_as_update_v1(&before);
+        room.binary(0, &encode(&Message::Sync(SyncMessage::Update(u))), t0)
+            .expect("改动用得上");
+        // 每次都隔够了。
+        let now = t0 + PERSIST_EVERY * (i as u32 + 1);
+        let t = Instant::now();
+        let op = room.persist(now);
+        let took = t.elapsed();
+        assert!(matches!(op, Some(Persist::Save(_))));
+        if i > 0 {
+            out.push(took);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -855,6 +1172,9 @@ mod tests {
             while let Ok(f) = self.rx.try_recv() {
                 match f {
                     Frame::Text(t) => self.texts.push(serde_json::from_str(&t).unwrap()),
+                    Frame::Close(code, _) => {
+                        self.texts.push(json!({"type": "close", "code": code}))
+                    }
                     Frame::Binary(b) => {
                         let mut decoder = DecoderV1::new(Cursor::new(&b));
                         for m in MessageReader::new(&mut decoder) {
@@ -1232,6 +1552,170 @@ mod tests {
             t0,
         );
         assert!(job.is_some());
+    }
+
+    /// 一个房间：甲播了种，乙也在；甲打了 `typed`（算改动）。
+    fn room_with_two(typed: &str) -> (RoomState, Client, Client, Instant) {
+        let t0 = Instant::now();
+        let mut room = RoomState::new("ctx_x", 1, snap("t", "正文"));
+        let mut a = Client::join(&mut room, 1, "甲");
+        a.type_at(&mut room, "正文", t0);
+        room.control(1, Control::Seeded, t0);
+        let mut b = Client::join(&mut room, 2, "乙");
+        if !typed.is_empty() {
+            a.type_at(&mut room, typed, t0);
+        }
+        a.pump(&mut room);
+        b.pump(&mut room);
+        (room, a, b, t0)
+    }
+
+    #[test]
+    fn outside_change_without_pending_reloads() {
+        let (mut room, mut a, mut b, _) = room_with_two("");
+        // 索引还停在旧的：不算。
+        room.observe(Some(1), || Some(snap("t", "正文")));
+        assert!(!room.dead);
+        // 房间外面改成了第 2 版，房间里没有没写进去的：让大家重新连上。
+        room.observe(Some(2), || Some(snap("t", "外面改的")));
+        a.pump(&mut room);
+        assert!(a.last("close").is_none(), "先删存着的，再关");
+        room.send_closes();
+        a.pump(&mut room);
+        b.pump(&mut room);
+        assert_eq!(a.last("close").unwrap()["code"], CLOSE_RELOAD);
+        assert_eq!(b.last("close").unwrap()["code"], CLOSE_RELOAD);
+        assert!(room.dead && room.idle());
+    }
+
+    #[test]
+    fn outside_change_with_pending_stops_then_overwrite_or_discard() {
+        let (mut room, mut a, mut b, t0) = room_with_two("，房间里改的");
+        assert!(room.dirty);
+        room.observe(Some(2), || Some(snap("外面的标题", "外面改的")));
+        a.pump(&mut room);
+        assert_eq!(a.last("stale").unwrap()["current"], 2);
+        assert!(!room.dead);
+        // 停下了：不问人要 Markdown。
+        room.tick(t0 + IDLE * 2);
+        a.pump(&mut room);
+        assert!(a.last("save").is_none());
+        // 同样的再看一遍不再发。
+        a.texts.clear();
+        room.observe(Some(2), || Some(snap("外面的标题", "外面改的")));
+        a.pump(&mut room);
+        assert!(a.last("stale").is_none());
+        // 覆盖的不是现在的版本：不算。
+        room.control(2, Control::Overwrite { revision: 1 }, t0);
+        assert!(room.stale.is_some());
+        // 看过第 2 版，用房间里的覆盖：马上问要 Markdown，以第 2 版为底。
+        room.control(2, Control::Overwrite { revision: 2 }, t0);
+        b.pump(&mut room);
+        assert_eq!(b.last("resumed").unwrap()["revision"], 2);
+        room.tick(t0);
+        a.pump(&mut room);
+        assert!(a.last("save").is_some());
+        let job = room
+            .control(
+                1,
+                Control::Content {
+                    sv: a.sv(),
+                    body: "正文，房间里改的".into(),
+                    title: Some("t".into()),
+                    tags: None,
+                    review_by: None,
+                },
+                t0,
+            )
+            .expect("要写提交");
+        assert_eq!(job.base_revision, 2);
+        let edit = job.new.edit_from(&job.old);
+        assert_eq!(edit.title.as_deref(), Some("t"), "标题按外面的比，改回来了");
+        assert_eq!(edit.body.as_deref(), Some("正文，房间里改的"));
+        room.saved(&job, Saved::Stale { current: Some(3) }, t0);
+        a.pump(&mut room);
+        assert_eq!(a.last("stale").unwrap()["current"], 3);
+        // 又被改了，这次丢掉房间里的：大家重新连上。
+        room.observe(Some(3), || Some(snap("t", "又改了")));
+        room.control(1, Control::Discard, t0);
+        assert_eq!(room.persist(t0), None);
+        room.send_closes();
+        b.pump(&mut room);
+        assert_eq!(b.last("close").unwrap()["code"], CLOSE_RELOAD);
+        assert!(room.dead && room.idle());
+    }
+
+    #[test]
+    fn gone_and_discard_only_when_stale() {
+        let (mut room, mut a, _b, t0) = room_with_two("x");
+        // 没停下时丢不掉。
+        room.control(1, Control::Discard, t0);
+        assert!(!room.dead);
+        room.observe(None, || None);
+        a.pump(&mut room);
+        let m = a.last("stale").unwrap();
+        assert_eq!(m["current"], Value::Null);
+        assert_eq!(m["gone"], true);
+    }
+
+    #[test]
+    fn persist_and_restore() {
+        let (mut room, mut a, _b, t0) = room_with_two("，改了");
+        let Some(Persist::Save(row)) = room.persist(t0) else {
+            panic!("有改动要存");
+        };
+        assert_eq!(row.revision, 1);
+        // 隔得太近不存；没再改也不存。
+        a.type_at(&mut room, "！", t0);
+        assert!(room.persist(t0 + PERSIST_EVERY / 2).is_none());
+        let Some(Persist::Save(row)) = room.persist(t0 + PERSIST_EVERY) else {
+            panic!("又改了，隔够了要存");
+        };
+        assert!(room.persist(t0 + PERSIST_EVERY * 3).is_none());
+        // 服务重启：从存着的接着改，不用播种，同一代，算没写进去。
+        let mut back = RoomState::restore("ctx_x", &row).expect("读得出来");
+        assert!(back.ready && back.dirty && back.persisted);
+        assert_eq!(back.epoch, room.epoch);
+        let c = Client::join(&mut back, 9, "丙");
+        let joined = c.last("joined").unwrap();
+        assert_eq!(joined["seed"], false);
+        assert_eq!(joined["epoch"], format!("{:x}", room.epoch));
+        assert_eq!(c.text(), "正文，改了！");
+        // 写进去了：删掉存着的这一代。
+        room.tick(t0 + IDLE * 2);
+        a.pump(&mut room);
+        let job = room
+            .control(
+                1,
+                Control::Content {
+                    sv: a.sv(),
+                    body: "正文，改了！".into(),
+                    title: None,
+                    tags: None,
+                    review_by: None,
+                },
+                t0,
+            )
+            .unwrap();
+        room.saved(
+            &job,
+            Saved::Ok {
+                revision: 2,
+                commit: "c".into(),
+            },
+            t0,
+        );
+        assert_eq!(
+            room.persist(t0 + IDLE * 3),
+            Some(Persist::Delete(room.epoch as i64))
+        );
+        assert!(room.persist(t0 + IDLE * 4).is_none());
+        // 读不出来的不用。
+        let bad = CollabRoom {
+            state: vec![1, 2, 3],
+            ..row
+        };
+        assert!(RoomState::restore("ctx_x", &bad).is_none());
     }
 
     #[test]

@@ -1162,7 +1162,7 @@
         onStatus: (st) => {
           last = st;
           showState(st);
-          if (leaving && st.state !== "live") leaving();
+          if (leaving && ["saved", "stale", "error", "closed"].includes(st.state)) leaving();
         },
         onMeta: (m) => {
           title.value = m.title;
@@ -1173,6 +1173,10 @@
           const others = [...new Set(names)];
           people.textContent = others.length ? `${others.join("、")} 也在改` : "现在只有你在改";
         },
+        // 重连以后换成了现在的版本，手里改的没接上：列出来让人复制。
+        onLost: (md) => status.append(h("div", { class: "note warn lost-note", role: "status" },
+          "换成了现在的版本，这里之前改的没接上。下面是之前这里的正文，要的话复制下来：",
+          h("pre", { class: "body" }, md || "（空）"))),
       });
       title.addEventListener("input", () => c.setMeta({ title: title.value.trim() }));
       tags.addEventListener("input", () => c.setMeta({ tags: splitTags(tags.value) }));
@@ -1187,37 +1191,74 @@
           h("label", {}, "复核日期（空着表示不用复核）", review))));
       const done = h("button", { type: "button", class: "primary", onclick: finish }, "改完了");
       actions.replaceChildren(done, state, people);
-      status.replaceChildren(h("p", { class: "muted small" },
-        "和别人一起改：打的字、光标别人马上看得到；不用点保存，停手几秒就写成上下文仓库里的一个提交（提交者是最后改的人）。点“改完了”马上写，写好了回到只读。Ctrl/⌘-Z 只撤销你自己改的。"));
+      const help = h("p", { class: "muted small" },
+        "和别人一起改：打的字、光标别人马上看得到；不用点保存，停手几秒就写成上下文仓库里的一个提交（提交者是最后改的人）。点“改完了”马上写，写好了回到只读。Ctrl/⌘-Z 只撤销你自己改的。断线了照样能打字，连上以后接着同步。");
+      status.replaceChildren(help);
       lockOthers(actions);
 
       function showState(st) {
-        const note = (cls, ...text) => status.replaceChildren(h("div", { class: `note ${cls}`, role: cls === "err" ? "alert" : "status" }, ...text));
+        const note = (cls, ...text) => status.replaceChildren(h("div", { class: `note ${cls}`, role: cls.startsWith("err") ? "alert" : "status" }, ...text));
         const reopen = () => h("div", { class: "actions" },
           h("button", { type: "button", class: "secondary", onclick: () => { c.destroy(); editing = null; showFile(d.path); } }, "重新打开"));
         switch (st.state) {
           case "connecting": state.textContent = "正在连上…"; break;
           case "waiting": state.textContent = `等${st.editors.length ? ` ${st.editors.join("、")} ` : "别人"}把内容准备好…`; break;
-          case "live": state.textContent = `第 ${st.revision} 版，改了会自动写进去`; c.focus(); break;
+          case "live":
+            state.textContent = `第 ${st.revision} 版，改了会自动写进去`;
+            // 停下、断线的提示换回说明（换成现在的版本时列出来的旧正文留着）。
+            if (status.querySelector(".collab-note")) status.replaceChildren(help, ...status.querySelectorAll(".lost-note"));
+            c.focus();
+            break;
           case "saved":
             state.textContent = st.commit
               ? `已写进去：第 ${st.revision} 版，提交 ${short(st.commit)}（${st.by}）`
               : "写进去的和现在的一样，没有新的提交";
             break;
+          case "reconnecting":
+            state.textContent = "连接断了，正在重连…";
+            note("warn collab-note", "和服务的连接断了，正在重连。照样能打字，连上以后接着同步、写进去。");
+            break;
           case "stale":
-            state.textContent = "停下了";
-            note("err", `房间外面先改了这一条（现在是第 ${st.current ?? "?"} 版），这里改的不再自动写进去，也没有覆盖。下面是这里改到的正文，要的话复制下来，点“重新打开”从现在的版本开始。`,
-              h("pre", { class: "body" }, c.markdown() || "（空）"), reopen());
+            state.textContent = "先不写进去";
+            showOutside(st);
             break;
           case "error":
             state.textContent = "没写进去，过一会儿再试";
-            note("err", `写提交出了错：${st.message}`);
+            note("err collab-note", `写提交出了错：${st.message}`);
             break;
           case "closed":
-            state.textContent = "连接断了";
+            state.textContent = "连不上了";
             if (st.code === 4001) { setToken(null); me = null; showLogin(st.reason || "要重新登录"); return; }
-            note("err", `和服务的连接断了${st.reason ? `（${st.reason}）` : ""}。没写进去的改动在服务端还在，点“重新打开”接着改。`, reopen());
+            note("err collab-note", st.code === 4004
+              ? "这一条没有了（归档了，或者不生效了），这里改的写不进去。下面是这里的正文，要的话复制下来。"
+              : `和服务的连接断了${st.reason ? `（${st.reason}）` : ""}，不再重连。下面是这里的正文，要的话复制下来。`,
+            h("pre", { class: "body" }, c.markdown() || "（空）"), reopen());
             break;
+        }
+      }
+
+      // 房间外面先改了：这里改的先不写，接着能改。列出现在的版本和这里的不同，让人选覆盖还是丢掉。
+      async function showOutside(st) {
+        const note = (...text) => status.replaceChildren(h("div", { class: "note err collab-note", role: "alert" }, ...text));
+        if (st.gone || st.current === null) {
+          note("这一条在房间外面归档了（或者不生效了），这里改的写不进去。下面是这里的正文，要的话复制下来。",
+            h("pre", { class: "body" }, c.markdown() || "（空）"),
+            h("div", { class: "actions" }, h("button", { type: "button", class: "secondary", onclick: () => { c.destroy(); editing = null; showFile(d.path); } }, "关掉")));
+          return;
+        }
+        const diff = h("div", { class: "blocks outside-diff" }, h("p", { class: "muted small" }, "正在取现在的版本…"));
+        const overwrite = h("button", { type: "button", class: "primary", onclick: () => { overwrite.disabled = true; c.overwrite(st.current); } }, "用这里的覆盖");
+        const discard = h("button", { type: "button", class: "secondary", onclick: () => { discard.disabled = true; c.discard(); } }, "丢掉这里改的，从现在的版本开始");
+        note(`房间外面先改了这一条（现在是第 ${st.current} 版），这里改的先不写进去，可以接着改。下面是现在的版本和这里的不同：绿的是这里有、现在的版本没有的，红的是现在的版本有、这里没有的。把要留的合进来以后点“用这里的覆盖”（我看过第 ${st.current} 版）；或者丢掉这里改的。`,
+          diff, h("div", { class: "actions" }, overwrite, discard));
+        try {
+          const now = (await api("GET", `/api/items/${enc(it.id)}`)).item;
+          diff.replaceChildren();
+          const shown = editor.showDiff(diff, now.body, c.markdown(), { assets: assetsFor(d.path), mentions: mentionsFor() });
+          if (!shown.ok) diff.replaceChildren(h("pre", { class: "body" }, now.body || "（空）"));
+          else if (shown.same) diff.replaceChildren(h("p", { class: "muted small" }, "正文一样（可能只改了标题、标签、复核日期）。"));
+        } catch (e) {
+          diff.replaceChildren(h("p", { class: "muted small" }, `取不到现在的版本：${e.message}`));
         }
       }
 
@@ -1233,6 +1274,11 @@
             ? `已写进去「${title.value.trim() || it.title}」：第 ${st.revision} 版，提交 ${short(st.commit)}。` : undefined;
           showFile(d.path, flash, flash ? { id: it.id, revision: st.revision } : undefined);
         };
+        if (last && last.state === "reconnecting" && c.pending()) {
+          done.disabled = false;
+          status.replaceChildren(help, h("div", { class: "note warn", role: "alert" }, "还没连上，改的还没写进去。连上以后再点“改完了”。"));
+          return;
+        }
         if (!last || last.state !== "live" && last.state !== "saved" || !c.pending()) return go();
         state.textContent = "正在写进去…";
         leaving = go;
@@ -1266,7 +1312,8 @@
         h("span", {}, it.id ? `第 ${it.revision ?? "?"} 版` : "还没有 id（tcms assign-ids），先不能改"),
         it.tags.length ? h("span", {}, it.tags.join("、")) : null,
         it.review_by ? h("span", {}, `复核 ${it.review_by}`) : null,
-        offers.length ? badge(`${offers.length} 条提议待审核`, "open") : null),
+        offers.length ? badge(`${offers.length} 条提议待审核`, "open") : null,
+        it.collab ? badge(it.collab.editors.length ? `${it.collab.editors.join("、")} 正在一起改` : "一起改的还没写进去", "open collab-badge") : null),
       body, actions, status,
       offers.map((p) => proposalBox(d, it, p, editor)));
     dropTarget();

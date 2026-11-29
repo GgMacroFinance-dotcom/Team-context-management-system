@@ -123,6 +123,11 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
         ms(m.relay.p95)
     );
     println!(
+        "  多人同时改，存一次房间（1 万字）    中位数 {:>6.3} 毫秒   p95 {:>6.3} 毫秒   不设门槛",
+        ms(m.persist.p50),
+        ms(m.persist.p95)
+    );
+    println!(
         "  加一个文件到服务里搜得到            {:>8.1} 毫秒（其中 tcms reindex {:.1} 毫秒）   门槛 {:.0} 毫秒",
         ms(m.swap),
         ms(m.reindex),
@@ -191,6 +196,7 @@ struct Measured {
     add_asset: Percentiles,
     read_asset: Percentiles,
     relay: Percentiles,
+    persist: Percentiles,
     reindex: Duration,
     swap: Duration,
     rss_served: Option<u64>,
@@ -539,6 +545,8 @@ async fn measure(
 
     // 多人同时改：一个房间 10 个人，转发一个改动。
     let relay = tcms_review::relay_bench(RELAY_PEERS, requests);
+    // 有没写进去的改动时每秒最多一次：把整份文档编码好、准备存进 PostgreSQL（不含写库）。
+    let persist = tcms_review::persist_bench(requests);
 
     client.cancel().await.context("断开 MCP")?;
     if tokio::time::timeout(Duration::from_secs(5), child.wait())
@@ -561,6 +569,7 @@ async fn measure(
         add_asset: percentiles(add_asset),
         read_asset: percentiles(read_asset),
         relay: percentiles(relay),
+        persist: percentiles(persist),
         reindex,
         swap: swaps[0],
         rss_served,
