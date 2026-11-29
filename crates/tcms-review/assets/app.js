@@ -480,7 +480,20 @@
         `生效的条目共 ${data.total} 条${data.total > data.limit ? `，只列前 ${data.limit} 条` : ""}${data.commit ? `；索引到提交 ${short(data.commit)}` : ""}。只读的地方直接改上下文仓库里的 Markdown 也行。`),
       h("div", { class: "panel" }, rows.length
         ? h("ul", { class: "list" }, rows)
-        : h("div", { class: "empty" }, "没有符合的条目。")));
+        : h("div", { class: "empty" }, "没有符合的条目。")),
+      newFileForm());
+  }
+
+  // 新建一页：填路径，打开一个空的文件页，加第一条时建出文件。
+  function newFileForm() {
+    const path = h("input", { type: "text", id: "new-file", placeholder: "role-macro/新的一页.md", "aria-label": "新文件的路径" });
+    return h("form", { class: "toolbar new-file", onsubmit: (ev) => {
+      ev.preventDefault();
+      const p = path.value.trim().replace(/^\/+/, "");
+      if (p) location.hash = fileHref(p.endsWith(".md") ? p : `${p}.md`);
+    } },
+    h("label", { for: "new-file" }, "新建一页"), path, h("button", { type: "submit", class: "secondary" }, "打开"),
+    h("span", { class: "muted small" }, "第一层目录是范围（比如 org、team-research、role-macro），加第一条时建出文件。"));
   }
 
   async function showItem(id, flash) {
@@ -532,6 +545,8 @@
 
   // 正在改的那一条（一次只改一条）。
   let editing = null;
+  // 正在拖的那一条（文件页里的序号）。
+  let dragging = null;
 
   // 草稿（docs/editor.md E2）：改的时候存在这个浏览器里，关掉、刷新、点到别处再回来还在；保存、放弃时删掉。
   // 只是这个浏览器里的方便，存不了（无痕窗口、禁了存储）就不存，关页面前浏览器问一句。
@@ -559,7 +574,16 @@
   // 索引跟上新提交要一点时间，没跟上时稍等再取。
   async function showFile(path, flash, expect) {
     const editor = await loadEditor();
-    let d = await api("GET", filePath(path));
+    // 还没有的文件：显示空的一页，加第一条时建出来。路径不对时照常报错。
+    const fetchFile = async () => {
+      try {
+        return await api("GET", filePath(path));
+      } catch (e) {
+        if (e.status !== 404) throw e;
+        return { path, scope: null, commit: null, text: "", defaults: {}, items: [], warnings: [], missing: true };
+      }
+    };
+    let d = await fetchFile();
     const behind = (d) => {
       if (!expect) return false;
       if (expect.commit) return d.commit !== expect.commit;
@@ -568,7 +592,7 @@
     };
     for (let i = 0; behind(d) && i < 20; i++) {
       await new Promise((ok) => setTimeout(ok, 250));
-      d = await api("GET", filePath(path));
+      d = await fetchFile();
     }
     editing = null;
     const handles = [];
@@ -586,12 +610,12 @@
       h("div", { class: "crumbs" }, h("a", { href: "#/items" }, "← 条目列表")),
       h("h1", { class: "mono" }, d.path),
       h("div", { class: "meta" },
-        badge(d.scope),
+        d.scope ? badge(d.scope) : null,
         h("span", {}, `${d.items.length} 条`),
-        h("span", {}, `提交 ${short(d.commit)}`)),
+        d.missing ? h("span", {}, "还没有这个文件，加第一条时建出来") : h("span", {}, `提交 ${short(d.commit)}`)),
       flash ? h("div", { class: "note ok", role: "status" }, flash) : null,
       d.warnings.length ? h("div", { class: "note warn" }, d.warnings.map((w) => h("div", {}, `${w.line ? `第 ${w.line} 行：` : ""}${w.message}`))) : null,
-      sections.length ? list : h("div", { class: "panel empty" }, "这个文件里没有条目。"),
+      sections.length ? list : h("div", { class: "panel empty" }, d.missing ? "这一页还是空的。" : "这个文件里没有条目。"),
       sections.length ? null : list,
       pageStatus, addLast);
     views = handles;
@@ -639,6 +663,13 @@
         const j = i + delta;
         [items[i], items[j]] = [items[j], items[i]];
         return save({ items }, `已把「${d.items[i].title}」${delta < 0 ? "上移" : "下移"}`, where);
+      },
+      // 把第 `from` 条挪到第 `to` 条的位置（都从 0 数，`to` 是挪完以后的位置）。
+      reorder(from, to, where) {
+        const items = listed();
+        const [x] = items.splice(from, 1);
+        items.splice(to, 0, x);
+        return save({ items }, `已把「${d.items[from].title}」挪到第 ${to + 1} 条`, where);
       },
       archive(i, where) {
         const items = listed();
@@ -882,14 +913,62 @@
     }
 
     readOnly();
-    return h("section", { class: "panel item-section", "data-item": it.id || "" },
-      h("h2", {}, it.id ? h("a", { href: `#/items/${enc(it.id)}` }, it.title) : it.title),
+    const sectionEl = h("section", { class: "panel item-section", "data-item": it.id || "" },
+      h("h2", { class: "item-head" },
+        dragHandle(),
+        it.id ? h("a", { href: `#/items/${enc(it.id)}` }, it.title) : it.title),
       h("div", { class: "meta" },
         badge(kindWord(it.kind)),
         h("span", {}, it.id ? `第 ${it.revision ?? "?"} 版` : "还没有 id（tcms assign-ids），先不能改"),
         it.tags.length ? h("span", {}, it.tags.join("、")) : null,
         it.review_by ? h("span", {}, `复核 ${it.review_by}`) : null),
       body, actions, status);
+    dropTarget();
+    return sectionEl;
+
+    // 拖动排序：按住标题左边的把手拖到别的条目上，落在那一条的上半截是放在它前面，下半截是放在它后面。
+    // 改着一条、加着一条时不能拖。键盘用“上移”“下移”。
+    function dragHandle() {
+      if (!page.ready || d.items.length < 2) return null;
+      return h("span", {
+        class: "drag-handle", draggable: "true", title: "拖动排序", "aria-hidden": "true",
+        ondragstart: (ev) => {
+          if (editing) return ev.preventDefault();
+          dragging = i;
+          ev.dataTransfer.effectAllowed = "move";
+          ev.dataTransfer.setData("text/plain", it.title);
+          sectionEl.classList.add("dragging");
+        },
+        ondragend: () => {
+          dragging = null;
+          document.querySelectorAll(".item-section").forEach((el) => el.classList.remove("dragging", "drop-before", "drop-after"));
+        },
+      }, "⋮⋮");
+    }
+    function dropTarget() {
+      const after = (ev) => {
+        const r = sectionEl.getBoundingClientRect();
+        return ev.clientY > r.top + r.height / 2;
+      };
+      sectionEl.addEventListener("dragover", (ev) => {
+        if (dragging === null || dragging === i) return;
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = "move";
+        const a = after(ev);
+        sectionEl.classList.toggle("drop-after", a);
+        sectionEl.classList.toggle("drop-before", !a);
+      });
+      sectionEl.addEventListener("dragleave", () => sectionEl.classList.remove("drop-before", "drop-after"));
+      sectionEl.addEventListener("drop", (ev) => {
+        if (dragging === null || dragging === i) return;
+        ev.preventDefault();
+        const from = dragging;
+        let to = after(ev) ? i + 1 : i;
+        if (from < to) to -= 1;
+        sectionEl.classList.remove("drop-before", "drop-after");
+        if (to !== from) page.reorder(from, to, status);
+      });
+    }
   }
 
 
