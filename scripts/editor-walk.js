@@ -1,6 +1,7 @@
-// 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条、用 Markdown 快捷输入加块、
-// 勾待办、撤销、保存成提交；别人先改了时停下、两边都列出来；粘贴网页、代码编辑器里的 Markdown、纯文本，复制出来是 Markdown；
-// 表格（加行、跳格、对齐）；斜杠菜单、编辑时改标题和标签、草稿（点到别处再回来接着改）；整页：上移下移、加一条、归档，别人先改了时整页停下。
+// 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条（进这一条的房间，“改完了”写成提交）、
+// 用 Markdown 快捷输入加块、勾待办、撤销；没改就“改完了”不提交；房间外面先改了时停下、列出不同；粘贴网页、代码编辑器里的 Markdown、
+// 纯文本，复制出来是 Markdown；表格（加行、跳格、对齐）；斜杠菜单、编辑时改标题和标签；改到一半点到别处，回来接着改；
+// 整页：上移下移、加一条、归档，别人先改了时整页停下。两个人一起改见 scripts/collab-walk.js。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/editor-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -17,7 +18,8 @@ const FILE = 'role-macro/口径.md';
 const RULE = 'ctx_01JDX4M6Q8EEEEEEEEEEEEEEEE';
 const STEPS = 'ctx_01JDX4M6Q8FFFFFFFFFFFFFFFF';
 const log = (...a) => console.log(...a);
-function check(cond, msg) { if (!cond) { throw new Error('没通过：' + msg); } log('✓ ' + msg); }
+let lastCheck = '';
+function check(cond, msg) { if (!cond) { throw new Error('没通过：' + msg); } lastCheck = msg; log('✓ ' + msg); }
 const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' });
 const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
 
@@ -26,7 +28,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   const page = await browser.newPage({ viewport: { width: 1000, height: 1000 } });
   const errors = [];
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('pageerror', (e) => { errors.push(String(e)); log('ERR after', lastCheck, e.stack); });
   const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true }); };
   const section = (id) => page.locator(`section[data-item="${id}"]`);
   const editor = (id) => section(id).locator('.tcms-body.editing');
@@ -37,10 +39,20 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
     // 浏览器的选区变化是异步告诉编辑器的，紧接着按回车可能还用的是旧的光标。
     await page.waitForTimeout(100);
   };
-  // 等页面顶上出现含 `expect` 的“已保存”（上一次保存的那句可能还在）。
+  // 等页面顶上出现含 `expect` 的“已保存”“已写进去”（上一次的那句可能还在）。
   const saved = async (expect) => {
     await page.waitForFunction((t) => document.querySelector('.note.ok')?.textContent.includes(t), expect, { timeout: 10000 });
     return true;
+  };
+  // 点“改这一条”，等连上房间、能打字。
+  const open = async (id) => {
+    await section(id).getByRole('button', { name: '改这一条' }).click();
+    await section(id).locator('.collab-state', { hasText: '改了会自动写进去' }).waitFor();
+  };
+  // 点“改完了”，等写进去、回到只读。
+  const done = async (id, expect) => {
+    await section(id).getByRole('button', { name: '改完了' }).click();
+    return saved(expect);
   };
 
   await page.goto(`${base}/review`);
@@ -51,10 +63,9 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
 
   // 改第一条：在最后加一个小标题和一个待办（用 Markdown 快捷输入打）。
   const commits = Number(git('rev-list', '--count', 'HEAD').trim());
-  await section(RULE).getByRole('button', { name: '改这一条' }).click();
-  await page.waitForSelector('.tcms-body.editing');
+  await open(RULE);
   check(await section(STEPS).getByRole('button', { name: '改这一条' }).isDisabled(), '一次只能改一条');
-  check((await section(RULE).locator('.actions').textContent()).includes('没有改动'), '刚打开时没有改动');
+  check((await section(RULE).locator('.collab-people').textContent()).includes('现在只有你在改'), '刚打开时只有自己');
   await toEnd(RULE);
   // 最后一块是引用：回车两次出到引用外面。
   await page.keyboard.press('Enter');
@@ -67,42 +78,37 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   check(await editor(RULE).locator('h3', { hasText: '季调' }).count() === 1, '打 ### 变成三级标题');
   check(await editor(RULE).locator('strong', { hasText: '季调后' }).count() === 1, '打 **…** 变成粗体');
   check(await editor(RULE).locator('li[data-checked=false]', { hasText: '核对季调口径' }).count() === 1, '打 - [ ] 变成待办');
-  check((await section(RULE).locator('.actions').textContent()).includes('改了，还没保存'), '显示改了还没保存');
   await shot('01-editing');
-  await section(RULE).getByRole('button', { name: '保存' }).click();
-  check(await saved('已保存「同比怎么算」：第 2 版'), '保存成第 2 版');
+  check(await done(RULE, '已写进去「同比怎么算」：第 2 版'), '改完了写成第 2 版');
   check(Number(git('rev-list', '--count', 'HEAD').trim()) === commits + 1, 'git 里多了一个提交');
   check(git('log', '-1', '--format=%an').trim() === '王审核', '提交者是审核的人');
   const text = fileText();
   check(text.includes('### 季调\n\n用**季调后**的数。\n\n- [ ] 核对季调口径'), '文件里是规范写法的 Markdown');
   check(text.includes('## 周报前要做的'), '同文件的别的条目还在');
-  check(await section(RULE).locator('.tcms-body[contenteditable=false]').count() === 1, '保存后回到只读');
+  check(await section(RULE).locator('.tcms-body[contenteditable=false]').count() === 1, '写进去以后回到只读');
   check((await section(RULE).locator('.meta').textContent()).includes('第 2 版'), '页面上的版本号跟着变');
 
   // 再改：点方框勾上待办；撤销一次打字。
-  await section(RULE).getByRole('button', { name: '改这一条' }).click();
+  await open(RULE);
   await toEnd(RULE);
   await page.keyboard.type('多打的字');
   await page.keyboard.press('Control+z');
-  check((await section(RULE).locator('.actions').textContent()).includes('没有改动'), '撤销以后又是没有改动');
+  check(!(await editor(RULE).textContent()).includes('多打的字'), '撤销以后打的字没了');
   const box = await editor(RULE).locator('li[data-checked]').boundingBox();
   await page.mouse.click(box.x - 12, box.y + box.height / 2);
   check(await editor(RULE).locator('li[data-checked=true]').count() === 1, '点方框勾上待办');
-  await section(RULE).getByRole('button', { name: '保存' }).click();
-  check(await saved('已保存「同比怎么算」：第 3 版'), '勾上以后保存成第 3 版');
+  check(await done(RULE, '已写进去「同比怎么算」：第 3 版'), '勾上以后写成第 3 版');
   check(fileText().includes('- [x] 核对季调口径'), '文件里是 - [x]');
 
-  // 放弃：改了不保存，不提交。
+  // 没改就点“改完了”：不提交，回到只读。
   const before = git('rev-parse', 'HEAD');
-  await section(STEPS).getByRole('button', { name: '改这一条' }).click();
-  await editor(STEPS).click();
-  await page.keyboard.type('不要的字');
-  await section(STEPS).getByRole('button', { name: '放弃' }).click();
-  check(git('rev-parse', 'HEAD') === before, '放弃以后没有提交');
-  check(!(await section(STEPS).textContent()).includes('不要的字'), '放弃以后显示原来的');
+  await open(STEPS);
+  await section(STEPS).getByRole('button', { name: '改完了' }).click();
+  await section(STEPS).locator('.tcms-body[contenteditable=false]').waitFor();
+  check(git('rev-parse', 'HEAD') === before, '没改就改完了，没有提交');
 
-  // 别人先改了：打开以后，有人经接口改了同一条，再保存要停下。
-  await section(STEPS).getByRole('button', { name: '改这一条' }).click();
+  // 房间外面先改了：打开以后，有人经接口改了同一条，这里改的先不写，列出不同。
+  await open(STEPS);
   await toEnd(STEPS);
   await page.keyboard.press('Enter');
   await page.keyboard.type('我加的一段。');
@@ -111,25 +117,28 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
     headers: { Authorization: `Bearer ${reviewer}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ base_revision: 1, body: '别人改的正文。' }),
   });
-  check(other.ok, '另一个人先保存了');
+  check(other.ok, '另一个人先改了');
   const head = git('rev-parse', 'HEAD');
-  await section(STEPS).getByRole('button', { name: '保存' }).click();
-  await page.waitForSelector('.compare');
-  check((await section(STEPS).locator('.note.err').textContent()).includes('别人先改了这一条'), '别人先改了时停下');
-  check((await section(STEPS).locator('.compare').textContent()).includes('别人改的正文。'), '列出现在的');
-  check((await section(STEPS).locator('.compare').textContent()).includes('我加的一段。'), '列出你改的');
-  check(git('rev-parse', 'HEAD') === head, '没有覆盖别人的提交');
-  // 那次 409 浏览器会记一条“加载资源失败”，是预期的。
-  for (let i = errors.length - 1; i >= 0; i--) if (errors[i].includes('409')) errors.splice(i, 1);
+  await page.waitForFunction((id) => {
+    const d = document.querySelector(`section[data-item="${id}"] .outside-diff`);
+    return d && d.textContent.includes('别人改的正文') && d.textContent.includes('我加的一段');
+  }, STEPS);
+  check((await section(STEPS).locator('.note.err').textContent()).includes('房间外面先改了这一条'), '房间外面先改了时停下');
+  check(true, '列出现在的和这里改的不同');
+  await page.waitForTimeout(3500);
+  check(git('rev-parse', 'HEAD') === head, '停着的时候不写，没有覆盖别人的提交');
   await shot('02-stale');
-  await section(STEPS).getByRole('button', { name: '重新打开' }).click();
-  await page.waitForFunction(() => document.querySelector('section[data-item="ctx_01JDX4M6Q8FFFFFFFFFFFFFFFF"]')?.textContent.includes('别人改的正文。'));
-  check(true, '重新打开是现在的版本');
+  await section(STEPS).getByRole('button', { name: '丢掉这里改的，从现在的版本开始' }).click();
+  await page.waitForFunction((id) => document.querySelector(`section[data-item="${id}"] .tcms-body.editing`)?.textContent.includes('别人改的正文。'), STEPS);
+  check(await section(STEPS).locator('.lost-note').count() === 1, '丢掉以后换成现在的版本，之前的正文列出来');
+  await section(STEPS).getByRole('button', { name: '改完了' }).click();
+  await page.waitForFunction((id) => document.querySelector(`section[data-item="${id}"] .tcms-body[contenteditable=false]`)?.textContent.includes('别人改的正文。'), STEPS);
+  check(git('rev-parse', 'HEAD') === head, '丢掉以后没有提交，显示的是现在的版本');
 
   // 表格（E3）：有表格的那条能改了。点进格子，回车到下一行（最后一行时加一行），Tab 跳格，工具栏让一列靠右。
   const TBL = 'ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG';
   check(await section(TBL).locator('.tcms-body table th', { hasText: '指标' }).count() === 1, '表格显示成表格');
-  await section(TBL).getByRole('button', { name: '改这一条' }).click();
+  await open(TBL);
   await editor(TBL).locator('td', { hasText: 'CPI' }).click();
   await page.keyboard.press('End');
   await page.waitForTimeout(100);
@@ -140,10 +149,9 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   await page.keyboard.type('每月 9 日');
   await page.locator('.table-menu').getByRole('button', { name: '这一列靠右' }).click();
   await shot('02b-table');
-  await section(TBL).getByRole('button', { name: '保存' }).click();
-  check(await saved('已保存「常用指标」：第 2 版'), '改表格保存成第 2 版');
+  check(await done(TBL, '已写进去「常用指标」：第 2 版'), '改表格写成第 2 版');
   check(fileText().includes('| 指标 | 发布日 |\n| --- | ---: |\n| CPI | 每月 9 日 |\n| PPI | 每月 9 日 |'), '文件里表格加了一行、第二列靠右');
-  check(await page.locator('.table-menu').isHidden(), '保存以后工具栏收起来');
+  check(await page.locator('.table-menu').isHidden(), '写进去以后工具栏收起来');
 
   // 粘贴：网页、代码编辑器复制的 Markdown（HTML 只是上了色）、纯文本 Markdown。
   const paste = (id, data) => editor(id).evaluate((el, d) => {
@@ -151,7 +159,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
     for (const [type, value] of Object.entries(d)) dt.setData(type, value);
     el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
   }, data);
-  await section(RULE).getByRole('button', { name: '改这一条' }).click();
+  await open(RULE);
   // 最后一块是待办列表：回车两次出到列表外面。
   await toEnd(RULE);
   await page.keyboard.press('Enter');
@@ -188,15 +196,14 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
     return dt.getData('text/plain');
   });
   check(copied.includes('### 网页标题') && copied.includes('- [x] 网页待办') && copied.includes('```py\nx = 1\n```'), '复制出来是规范写法的 Markdown');
-  await section(RULE).getByRole('button', { name: '保存' }).click();
-  check(await saved('已保存「同比怎么算」：第 4 版'), '粘贴以后保存成第 4 版');
+  check(await done(RULE, '已写进去「同比怎么算」：第 4 版'), '粘贴以后写成第 4 版');
   const pasted = fileText();
   check(pasted.includes('### 网页标题\n\n一段**粗**\n\n- [x] 网页待办\n\n```py\nx = 1\n```\n\n| 表头 |\n| --- |\n| 表里的字 |\n\n表后面的一段'), '文件里是粘进来的块，表格是 Markdown 表格');
   check(pasted.includes('### 从编辑器来\n\n- 甲\n- 乙') && pasted.includes('只有纯文本的**粗体**'), '文件里有粘进来的 Markdown');
   await shot('03-pasted');
 
   // 斜杠菜单：行首打 /db 回车变成待办；顺手改标题和标签。
-  await section(RULE).getByRole('button', { name: '改这一条' }).click();
+  await open(RULE);
   await toEnd(RULE);
   await page.keyboard.press('Enter');
   await page.keyboard.type('/');
@@ -211,30 +218,26 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   check(await editor(RULE).locator('li[data-checked=false]', { hasText: '斜杠菜单加的待办' }).count() === 1, '斜杠菜单把段落变成待办');
   await section(RULE).locator('.prop-title').fill('同比和环比怎么算');
   await section(RULE).locator('.prop-tags').fill('口径、同比');
-  await section(RULE).getByRole('button', { name: '保存' }).click();
-  check(await saved('已保存「同比和环比怎么算」：第 5 版'), '标题、标签和正文一起保存成第 5 版');
+  check(await done(RULE, '已写进去「同比和环比怎么算」：第 5 版'), '标题、标签和正文一起写成第 5 版');
   const props = fileText();
   check(props.includes('## 同比和环比怎么算') && props.includes('- [ ] 斜杠菜单加的待办'), '文件里标题改了、待办在');
   check(/<!-- ctx id=ctx_01JDX4M6Q8EEEEEEEEEEEEEEEE[^>]*tags="口径, 同比"/.test(props), '文件里标签改了');
 
-  // 草稿：改到一半点到别处，回来接着改，保存。
-  await section(STEPS).getByRole('button', { name: '改这一条' }).click();
+  // 改到一半点到别处：改的留在服务端的房间里，页面上写明；回来再点“改这一条”接着改。
+  await open(STEPS);
   await toEnd(STEPS);
   await page.keyboard.type('写到一半');
-  await page.waitForTimeout(500);
+  await page.waitForTimeout(300);
   await page.click('nav a[data-tab=items]');
   await page.waitForSelector('#scope');
   await page.goBack();
-  await page.waitForSelector(`section[data-item="${STEPS}"] .draft-note`);
-  check((await section(STEPS).locator('.draft-note').textContent()).includes('有没保存的草稿'), '回来看到草稿');
-  check(!(await section(STEPS).locator('.tcms-body').textContent()).includes('写到一半'), '没保存前页面上还是原来的');
-  await section(STEPS).getByRole('button', { name: '接着改' }).click();
-  check((await editor(STEPS).textContent()).includes('写到一半'), '接着改：草稿里的字还在');
-  check((await section(STEPS).locator('.actions').first().textContent()).includes('改了，还没保存'), '接着改：显示改了还没保存');
-  await section(STEPS).getByRole('button', { name: '保存' }).click();
-  check(await saved('已保存「周报前要做的」：第 3 版'), '草稿保存成第 3 版');
-  check(fileText().includes('写到一半'), '文件里有草稿里的字');
-  check(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tcms-draft:')).length) === 0, '保存以后草稿删掉了');
+  await page.waitForSelector(`section[data-item="${STEPS}"] .collab-badge`);
+  check((await section(STEPS).locator('.collab-badge').textContent()).includes('一起改的还没写进去'), '回来看到还没写进去');
+  check(!(await section(STEPS).locator('.tcms-body').textContent()).includes('写到一半'), '没写进去前页面上还是原来的');
+  await open(STEPS);
+  check((await editor(STEPS).textContent()).includes('写到一半'), '接着改：之前打的字还在');
+  check(await done(STEPS, '已写进去「周报前要做的」：第 3 版'), '接着改写成第 3 版');
+  check(fileText().includes('写到一半'), '文件里有之前打的字');
 
   // 整页：上移下移、加一条、归档，每次一个提交（POST /api/files）。
   const TABLE = 'ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG';

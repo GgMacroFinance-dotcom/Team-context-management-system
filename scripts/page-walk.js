@@ -120,10 +120,11 @@ const rows = (schema) => psql(
 
   // 改属性：第二条改标题、加标签。
   await section('统计局发布日').getByRole('button', { name: '改这一条' }).click();
+  await section('统计局发布日').locator('.collab-state', { hasText: '改了会自动写进去' }).waitFor();
   await section('统计局发布日').locator('.prop-title').fill('统计局的发布日');
   await section('统计局发布日').locator('.prop-tags').fill('日历');
-  await section('统计局发布日').getByRole('button', { name: '保存' }).click();
-  check(await saved('已保存「统计局的发布日」'), '改第二条的标题和标签');
+  await section('统计局发布日').getByRole('button', { name: '改完了' }).click();
+  check(await saved('已写进去「统计局的发布日」'), '改第二条的标题和标签');
 
   // 拖动排序：第三条拖到第一条的上半截，放在最前面。
   await section('周报怎么出').locator('.drag-handle').dragTo(section('数字要写来源'), { targetPosition: { x: 200, y: 10 } });

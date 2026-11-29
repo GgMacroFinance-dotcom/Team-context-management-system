@@ -49,7 +49,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
 
   // 改“周报前要做的”：在最后一段后面打 @同比，搜到“同比怎么算”，回车插进链接。
   await section(STEPS).getByRole('button', { name: '改这一条' }).click();
-  await editor(STEPS).waitFor();
+  await section(STEPS).locator('.collab-state', { hasText: '改了会自动写进去' }).waitFor();
   await editor(STEPS).locator(':scope > :last-child').click();
   await page.keyboard.press('End');
   await page.waitForTimeout(100);
@@ -70,8 +70,8 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   await page.keyboard.type('。');
   check(await editor(STEPS).locator(`a.mention[href="ctx://item/${RULE}"]`, { hasText: '同比怎么算' }).count() === 1, '插进来的是指向那一条的链接');
 
-  await section(STEPS).getByRole('button', { name: '保存' }).click();
-  check(await saved('已保存「周报前要做的」'), '保存');
+  await section(STEPS).getByRole('button', { name: '改完了' }).click();
+  check(await saved('已写进去「周报前要做的」'), '改完了写进去');
   check(Number(git('rev-list', '--count', 'HEAD').trim()) === commits + 1, '一个提交');
   check(fileText().includes(`有问题发 a@b 口径见[同比怎么算](ctx://item/${RULE})。`), '文件里是 [标题](ctx://item/<id>) 的链接');
 

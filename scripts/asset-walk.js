@@ -1,5 +1,5 @@
 // 图片和附件（docs/editor.md E3 的验收：插图片，刷新以后还在）：在浏览器里改一条，斜杠菜单插图片、插附件，
-// 粘贴一张截图、拖进来一张图，保存；查 git 里的 assets/ 和正文；只读时图片显示出来、点附件下载；刷新以后图片还在；
+// 粘贴一张截图、拖进来一张图，改完了写进去；查 git 里的 assets/ 和正文；只读时图片显示出来、点附件下载；刷新以后图片还在；
 // 太大的文件传不上。对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。
 // 要装 Playwright 和 Chromium，Node 22 以上：
 //
@@ -115,7 +115,7 @@ function png(w, h, [r, g, b]) {
 
   // 只读时斜杠菜单里没有图片、附件；编辑时有。
   await section(STEPS).getByRole('button', { name: '改这一条' }).click();
-  await editor(STEPS).waitFor();
+  await section(STEPS).locator('.collab-state', { hasText: '改了会自动写进去' }).waitFor();
   await toEnd(STEPS);
   await page.keyboard.press('Enter');
   await page.keyboard.press('Enter');
@@ -165,9 +165,9 @@ function png(w, h, [r, g, b]) {
   check(commitCount() === before, '传不上时不提交');
   await shot('e3-image-editing');
 
-  // 保存：正文里是图片和链接，地址相对这个文件。
-  await section(STEPS).getByRole('button', { name: '保存' }).click();
-  check(await note('已保存「周报前要做的」'), '保存');
+  // 改完了：写成一个提交，正文里是图片和链接，地址相对这个文件。
+  await section(STEPS).getByRole('button', { name: '改完了' }).click();
+  check(await note('已写进去「周报前要做的」'), '改完了写进去');
   const text = fileText();
   const png1 = assets().find((a) => a.endsWith('CPI-走势.png'));
   const pdf = assets().find((a) => a.endsWith('季度报告.pdf'));
