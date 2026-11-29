@@ -85,6 +85,8 @@ export function showDiff(el: HTMLElement, before: string, after: string, options
 }
 
 export { editBody } from "./edit.ts";
+export { collabBody } from "./collab.ts";
+export type { Collab, CollabOptions, CollabStatus, Meta } from "./collab.ts";
 export type { CannotEdit, EditOptions, Editing } from "./edit.ts";
 export type { Assets, Uploaded } from "./assets.ts";
 export type { MentionItem, Mentions } from "./mention.ts";

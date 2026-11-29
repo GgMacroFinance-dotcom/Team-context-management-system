@@ -252,3 +252,12 @@ li.ProseMirror-selectednode { outline: none; }
 .tcms-diff .diff-added, .prop-change .diff-added { background: var(--add-bg); color: var(--add-text); text-decoration: none; }
 .tcms-diff [data-diff] { border-left: 3px solid currentColor; padding-left: 8px; border-radius: 2px; }
 .tcms-diff [data-diff="removed"] { text-decoration: line-through; }
+
+/* 和别人一起改（docs/editor.md E5）：别人的光标是一条带名字的竖线，颜色由编辑器按人设；别人选中的字统一淡色。 */
+.ProseMirror-yjs-cursor { position: relative; margin: 0 -1px; border-left: 2px solid var(--cursor-color, #888888); pointer-events: none; }
+.ProseMirror-yjs-cursor::after {
+  content: attr(data-name); position: absolute; top: -1.3em; left: -2px; padding: 0 4px; border-radius: 3px 3px 3px 0;
+  background: var(--cursor-color, #888888); color: #ffffff; font-size: 12px; line-height: 1.3em; font-weight: 600; white-space: nowrap;
+}
+.ProseMirror-yjs-selection { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.collab-people { margin-left: 4px; }

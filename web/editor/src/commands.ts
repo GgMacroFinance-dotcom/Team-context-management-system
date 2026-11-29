@@ -11,6 +11,7 @@ import {
   wrapIn,
 } from "prosemirror-commands";
 import { history, redo, undo } from "prosemirror-history";
+import { redoCommand as yRedo, undoCommand as yUndo } from "y-prosemirror";
 import {
   InputRule,
   inputRules,
@@ -146,12 +147,14 @@ export function buildInputRules(): Plugin {
   });
 }
 
-/** 编辑一条正文要用的插件：快捷输入、撤销重做、快捷键。 */
-export function editPlugins(): Plugin[] {
+/** 编辑一条正文要用的插件：快捷输入、撤销重做、快捷键。
+ * `collab` 为真时是多人同时改（collab.ts）：撤销重做用 y-prosemirror 的（只撤自己的），不加 prosemirror-history。 */
+export function editPlugins({ collab = false }: { collab?: boolean } = {}): Plugin[] {
+  const [u, r] = collab ? [yUndo, yRedo] : [undo, redo];
   const mod: Record<string, Command> = {
-    "Mod-z": undo,
-    "Shift-Mod-z": redo,
-    "Mod-y": redo,
+    "Mod-z": u,
+    "Shift-Mod-z": r,
+    "Mod-y": r,
     Backspace: undoInputRule,
     "Mod-b": toggleMark(marks.strong),
     "Mod-i": toggleMark(marks.em),
@@ -172,5 +175,5 @@ export function editPlugins(): Plugin[] {
   for (let level = MIN_HEADING; level <= MAX_HEADING; level++) {
     mod[`Shift-Ctrl-${level}`] = setBlockType(nodes.heading, { level });
   }
-  return [buildInputRules(), history(), keymap(mod), keymap(baseKeymap)];
+  return [buildInputRules(), ...(collab ? [] : [history()]), keymap(mod), keymap(baseKeymap)];
 }

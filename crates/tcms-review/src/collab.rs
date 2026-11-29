@@ -67,15 +67,38 @@ struct Peer {
     synced: bool,
 }
 
-/// 要写一个提交：问到的 Markdown，和写的时候用的版本号、提交者。
+/// 一条的内容：标题、正文、标签、复核日期（空字符串是不用复核）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Snapshot {
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    pub review_by: String,
+}
+
+impl Snapshot {
+    /// 和 `old` 比，只放改了的字段。
+    fn edit_from(&self, old: &Snapshot) -> ItemEdit {
+        let changed = |a: &String, b: &String| (a != b).then(|| a.clone());
+        ItemEdit {
+            title: changed(&self.title, &old.title),
+            body: changed(&self.body, &old.body),
+            tags: (self.tags != old.tags).then(|| self.tags.clone()),
+            review_by: changed(&self.review_by, &old.review_by),
+        }
+    }
+}
+
+/// 要写一个提交：问到的内容，和写的时候用的版本号、提交者。
 #[derive(Debug, Clone)]
 pub(crate) struct SaveJob {
     pub base_revision: i32,
-    pub title: Option<String>,
-    pub body: String,
+    /// 上一次写进去的（只提交改了的字段）。
+    pub old: Snapshot,
+    pub new: Snapshot,
     pub who: Reviewer,
     /// 问到的那份文档的状态向量（写完以后比一比，期间又改了就还要再写）。
-    sv: Vec<u8>,
+    sv: StateVector,
 }
 
 /// 写提交的结果。
@@ -85,6 +108,8 @@ pub(crate) enum Saved {
         revision: i32,
         commit: String,
     },
+    /// 和写进去的一样，不用提交。
+    Unchanged,
     /// 别人在房间外面先改了：现在是第几版。
     Stale {
         current: Option<i32>,
@@ -98,11 +123,13 @@ pub(crate) enum Saved {
 pub(crate) enum Control {
     /// 播完种了。
     Seeded,
-    /// 回答 `save`：这份文档的 Markdown。`sv` 是状态向量（十六进制）。
+    /// 回答 `save`：这份文档的 Markdown 和属性。`sv` 是状态向量（十六进制）。没给的属性照旧。
     Content {
         sv: String,
         body: String,
         title: Option<String>,
+        tags: Option<Vec<String>>,
+        review_by: Option<String>,
     },
     /// 马上写提交（点了“改完了”），不等停手。
     Flush,
@@ -114,8 +141,8 @@ pub(crate) struct RoomState {
     awareness: Awareness,
     /// 房间里的内容是从第几版开始改的（写了提交以后跟着变）。
     revision: i32,
-    title: String,
-    body: String,
+    /// 最后写进去的内容。
+    snap: Snapshot,
     /// 播完种了，可以同步。
     ready: bool,
     seeder: Option<u64>,
@@ -131,8 +158,9 @@ pub(crate) struct RoomState {
     stale: Option<Option<i32>>,
 }
 
-fn sv_of(doc: &Doc) -> Vec<u8> {
-    doc.transact().state_vector().encode_v1()
+/// 状态向量要解出来比：编码里各个 client 的先后不一定一样，字节不同不等于状态不同。
+fn sv_of(doc: &Doc) -> StateVector {
+    doc.transact().state_vector()
 }
 
 fn encode(m: &Message) -> Vec<u8> {
@@ -140,13 +168,12 @@ fn encode(m: &Message) -> Vec<u8> {
 }
 
 impl RoomState {
-    pub(crate) fn new(item: &str, revision: i32, title: &str, body: &str) -> Self {
+    pub(crate) fn new(item: &str, revision: i32, snap: Snapshot) -> Self {
         Self {
             item: item.to_owned(),
             awareness: Awareness::new(Doc::new()),
             revision,
-            title: title.to_owned(),
-            body: body.to_owned(),
+            snap,
             ready: false,
             seeder: None,
             peers: HashMap::new(),
@@ -197,8 +224,9 @@ impl RoomState {
 
     fn info(&self, seed: bool) -> Value {
         json!({
-            "type": "joined", "item": self.item, "revision": self.revision, "title": self.title,
-            "body": self.body, "seed": seed, "ready": self.ready,
+            "type": "joined", "item": self.item, "revision": self.revision, "title": self.snap.title,
+            "body": self.snap.body, "tags": self.snap.tags, "review_by": self.snap.review_by,
+            "seed": seed, "ready": self.ready,
             "editors": self.peers.values().map(|p| p.who.name.clone()).collect::<Vec<_>>(),
         })
     }
@@ -339,13 +367,15 @@ impl RoomState {
 
     fn update(&mut self, id: u64, u: &[u8], now: Instant) -> Result<(), String> {
         let update = Update::decode_v1(u).map_err(|e| format!("改动不对：{e}"))?;
-        let before = sv_of(self.awareness.doc());
-        self.awareness
-            .doc()
-            .transact_mut()
-            .apply_update(update)
-            .map_err(|e| format!("改动用不上：{e}"))?;
-        if sv_of(self.awareness.doc()) == before {
+        let changed = {
+            let doc = self.awareness.doc();
+            let mut txn = doc.transact_mut();
+            txn.apply_update(update)
+                .map_err(|e| format!("改动用不上：{e}"))?;
+            // 只删了字的改动不动状态向量，要看删了什么。收过的改动再来一遍时两样都是空的。
+            !txn.insert_set().is_empty() || !txn.delete_set().is_empty()
+        };
+        if !changed {
             return Ok(());
         }
         self.broadcast(
@@ -381,25 +411,46 @@ impl RoomState {
                 }
                 None
             }
-            Control::Content { sv, body, title } => {
+            Control::Content {
+                sv,
+                body,
+                title,
+                tags,
+                review_by,
+            } => {
                 if self.asked.map(|(a, _)| a) != Some(id) {
                     return None;
                 }
                 self.asked = None;
                 let now_sv = sv_of(self.awareness.doc());
-                if hex::decode(&sv).ok().as_deref() != Some(&now_sv[..]) || self.saving {
+                let theirs = hex::decode(&sv)
+                    .ok()
+                    .and_then(|b| StateVector::decode_v1(&b).ok());
+                if theirs.as_ref() != Some(&now_sv) || self.saving {
                     // 他还没收全，过一会儿再问。
                     return None;
                 }
-                let who = self.peers.get(&self.last_editor.unwrap_or(id))?.who.clone();
-                self.saving = true;
-                Some(SaveJob {
-                    base_revision: self.revision,
-                    title,
+                let new = Snapshot {
+                    title: title.unwrap_or_else(|| self.snap.title.clone()),
                     body,
+                    tags: tags.unwrap_or_else(|| self.snap.tags.clone()),
+                    review_by: review_by.unwrap_or_else(|| self.snap.review_by.clone()),
+                };
+                let who = self.peers.get(&self.last_editor.unwrap_or(id))?.who.clone();
+                let job = SaveJob {
+                    base_revision: self.revision,
+                    old: self.snap.clone(),
+                    new,
                     who,
                     sv: now_sv,
-                })
+                };
+                if job.new == job.old {
+                    // 改了又改回去了：不用提交。
+                    self.saved(&job, Saved::Unchanged, now);
+                    return None;
+                }
+                self.saving = true;
+                Some(job)
             }
             Control::Flush => {
                 if self.dirty {
@@ -442,14 +493,18 @@ impl RoomState {
         match r {
             Saved::Ok { revision, commit } => {
                 self.revision = revision;
-                self.body = job.body.clone();
-                if let Some(t) = &job.title {
-                    self.title = t.clone();
-                }
+                self.snap = job.new.clone();
                 // 写的时候又有人改了：还要再写一次。
                 self.dirty = sv_of(self.awareness.doc()) != job.sv;
                 self.broadcast_text(json!({
                     "type": "saved", "revision": revision, "commit": commit, "by": job.who.name,
+                }));
+            }
+            Saved::Unchanged => {
+                self.snap = job.new.clone();
+                self.dirty = sv_of(self.awareness.doc()) != job.sv;
+                self.broadcast_text(json!({
+                    "type": "saved", "revision": self.revision, "commit": null, "by": job.who.name,
                 }));
             }
             Saved::Stale { current } => {
@@ -480,13 +535,7 @@ impl Rooms {
 
     /// 取一条的房间，没有就建一个（同时起一个定时看要不要写提交的任务）。
     /// 已有的房间里没人、改动都写进去了、版本号却落后了（房间外面改过），重新建一个。
-    fn room(
-        self: &Arc<Self>,
-        item: &str,
-        revision: i32,
-        title: &str,
-        body: &str,
-    ) -> Arc<Mutex<RoomState>> {
+    fn room(self: &Arc<Self>, item: &str, revision: i32, snap: Snapshot) -> Arc<Mutex<RoomState>> {
         let mut rooms = self.rooms.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = rooms.get(item) {
             let g = r.lock().unwrap_or_else(|e| e.into_inner());
@@ -495,7 +544,7 @@ impl Rooms {
                 return r.clone();
             }
         }
-        let room = Arc::new(Mutex::new(RoomState::new(item, revision, title, body)));
+        let room = Arc::new(Mutex::new(RoomState::new(item, revision, snap)));
         rooms.insert(item.to_owned(), room.clone());
         tokio::spawn(ticker(
             Arc::downgrade(self),
@@ -536,12 +585,7 @@ async fn ticker(rooms: Weak<Rooms>, room: Weak<Mutex<RoomState>>, item: String) 
 
 /// 写一个提交（排在写入线程的队里，和“改单条”一样）。
 async fn commit(state: &AppState, item: &str, job: &SaveJob) -> Saved {
-    let change = ItemEdit {
-        title: job.title.clone(),
-        body: Some(job.body.clone()),
-        tags: None,
-        review_by: None,
-    };
+    let change = job.new.edit_from(&job.old);
     let author = crate::api::author_for(state, &job.who);
     match state
         .writer
@@ -561,6 +605,8 @@ async fn commit(state: &AppState, item: &str, job: &SaveJob) -> Saved {
         Err(e) if e.code() == "stale" => Saved::Stale {
             current: e.current(),
         },
+        // 正文转成 Markdown 时写法变了、内容没变。
+        Err(e) if e.message() == "没有改动" => Saved::Unchanged,
         Err(e) => Saved::Failed(e.message().to_owned()),
     }
 }
@@ -636,14 +682,22 @@ async fn run(state: AppState, item: String, mut s: WebSocket) {
             return close(s, 1011, "暂时核对不了令牌").await;
         }
     };
-    let (revision, title, body) = {
+    let (revision, snap) = {
         let index = state.live.current();
         match index.corpus().get(&item) {
-            Some(c) => (c.revision, c.title.clone(), c.body.clone()),
+            Some(c) => (
+                c.revision,
+                Snapshot {
+                    title: c.title.clone(),
+                    body: c.body.clone(),
+                    tags: c.tags.clone(),
+                    review_by: c.review_by.clone().unwrap_or_default(),
+                },
+            ),
             None => return close(s, 4004, "没有这一条（或者不是生效的）").await,
         }
     };
-    let room = state.collab.room(&item, revision, &title, &body);
+    let room = state.collab.room(&item, revision, snap);
     let id = state.collab.next_id();
     let (tx, mut rx) = mpsc::unbounded_channel();
     room.lock()
@@ -705,7 +759,7 @@ async fn run(state: AppState, item: String, mut s: WebSocket) {
 /// 基准用（`tcms bench serve`）：一个房间里 `peers` 个人，其中一个人接着一段 1 万字的正文一个字一个字地打 `updates` 次，
 /// 量服务端收到一个改动、用到自己的文档上、转发给别的人要多久。
 pub fn relay_bench(peers: usize, updates: usize) -> Vec<Duration> {
-    let mut room = RoomState::new("ctx_bench", 1, "t", "");
+    let mut room = RoomState::new("ctx_bench", 1, Snapshot::default());
     let mut keep = Vec::with_capacity(peers);
     for id in 0..peers as u64 {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -758,6 +812,14 @@ mod tests {
     use super::*;
     use yrs::updates::decoder::Decode;
     use yrs::{GetString, Text};
+
+    fn snap(title: &str, body: &str) -> Snapshot {
+        Snapshot {
+            title: title.into(),
+            body: body.into(),
+            ..Snapshot::default()
+        }
+    }
 
     fn reviewer(name: &str) -> Reviewer {
         Reviewer {
@@ -851,7 +913,7 @@ mod tests {
     #[test]
     fn seed_sync_save() {
         let t0 = Instant::now();
-        let mut room = RoomState::new("ctx_x", 1, "标题", "原来的正文");
+        let mut room = RoomState::new("ctx_x", 1, snap("标题", "原来的正文"));
         // 第一个人播种，第二个人等着。
         let mut a = Client::join(&mut room, 1, "甲");
         assert_eq!(a.last("joined").unwrap()["seed"], true);
@@ -888,7 +950,9 @@ mod tests {
                 Control::Content {
                     sv: a.sv(),
                     body: "x".into(),
-                    title: None
+                    title: None,
+                    tags: None,
+                    review_by: None,
                 },
                 t0
             )
@@ -901,6 +965,8 @@ mod tests {
                     sv: b.sv(),
                     body: "原来的正文，改过".into(),
                     title: None,
+                    tags: None,
+                    review_by: None,
                 },
                 t0,
             )
@@ -925,7 +991,7 @@ mod tests {
     #[test]
     fn stale_sv_and_changes_while_saving() {
         let t0 = Instant::now();
-        let mut room = RoomState::new("ctx_x", 3, "t", "");
+        let mut room = RoomState::new("ctx_x", 3, snap("t", ""));
         let mut a = Client::join(&mut room, 1, "甲");
         room.control(1, Control::Seeded, t0);
         let mut b = Client::join(&mut room, 2, "乙");
@@ -942,7 +1008,9 @@ mod tests {
                 Control::Content {
                     sv: a.sv(),
                     body: "一".into(),
-                    title: None
+                    title: None,
+                    tags: None,
+                    review_by: None,
                 },
                 t0
             )
@@ -958,6 +1026,8 @@ mod tests {
                     sv: b.sv(),
                     body: "一二".into(),
                     title: Some("新标题".into()),
+                    tags: None,
+                    review_by: None,
                 },
                 t0,
             )
@@ -983,6 +1053,8 @@ mod tests {
                     sv: b.sv(),
                     body: "一二三".into(),
                     title: None,
+                    tags: None,
+                    review_by: None,
                 },
                 t0,
             )
@@ -1004,7 +1076,7 @@ mod tests {
     #[test]
     fn seeder_leaves_and_flush() {
         let t0 = Instant::now();
-        let mut room = RoomState::new("ctx_x", 1, "t", "正文");
+        let mut room = RoomState::new("ctx_x", 1, snap("t", "正文"));
         let mut a = Client::join(&mut room, 1, "甲");
         let mut b = Client::join(&mut room, 2, "乙");
         a.type_at(&mut room, "播了一半", t0);
@@ -1034,9 +1106,138 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_and_meta() {
+        let t0 = Instant::now();
+        let mut room = RoomState::new(
+            "ctx_x",
+            1,
+            Snapshot {
+                title: "t".into(),
+                body: "正文".into(),
+                tags: vec!["a".into()],
+                review_by: String::new(),
+            },
+        );
+        let mut a = Client::join(&mut room, 1, "甲");
+        let joined = a.last("joined").unwrap().clone();
+        assert_eq!(joined["tags"], json!(["a"]));
+        assert_eq!(joined["review_by"], "");
+        room.control(1, Control::Seeded, t0);
+        // 改了又改回去：不提交，告诉大家写好了（没有提交号），不再问。
+        a.type_at(&mut room, "x", t0);
+        room.tick(t0 + IDLE);
+        a.pump(&mut room);
+        assert!(a.last("save").is_some());
+        let content = |a: &Client, tags: Option<Vec<String>>| Control::Content {
+            sv: a.sv(),
+            body: "正文".into(),
+            title: None,
+            tags,
+            review_by: None,
+        };
+        assert!(room.control(1, content(&a, None), t0).is_none());
+        a.pump(&mut room);
+        assert_eq!(a.last("saved").unwrap()["commit"], Value::Null);
+        assert!(!room.dirty);
+        // 只改了标签：提交里只有标签。
+        a.texts.clear();
+        a.type_at(&mut room, "y", t0);
+        room.tick(t0 + IDLE * 2);
+        a.pump(&mut room);
+        assert!(a.last("save").is_some());
+        let job = room
+            .control(1, content(&a, Some(vec!["a".into(), "b".into()])), t0)
+            .expect("要写提交");
+        let edit = job.new.edit_from(&job.old);
+        assert_eq!(edit.tags, Some(vec!["a".into(), "b".into()]));
+        assert!(edit.title.is_none() && edit.body.is_none() && edit.review_by.is_none());
+        // 写的人说没有改动（写法变了）：也算写好了。
+        room.saved(&job, Saved::Unchanged, t0);
+        assert!(!room.dirty && room.revision() == 1);
+        assert_eq!(room.snap.tags, vec!["a".to_owned(), "b".to_owned()]);
+    }
+
+    #[test]
+    fn deletes_are_relayed() {
+        let t0 = Instant::now();
+        let mut room = RoomState::new("ctx_x", 1, snap("t", ""));
+        let mut a = Client::join(&mut room, 1, "甲");
+        room.control(1, Control::Seeded, t0);
+        let mut b = Client::join(&mut room, 2, "乙");
+        a.type_at(&mut room, "一二", t0);
+        b.pump(&mut room);
+        room.dirty = false;
+        // 甲删掉一个字：状态向量不变，照样转给乙、算改动。
+        let t = a.doc.get_or_insert_text("t");
+        let before = a.doc.transact().state_vector();
+        t.remove_range(&mut a.doc.transact_mut(), 0, "一".len() as u32);
+        let u = a.doc.transact().encode_state_as_update_v1(&before);
+        room.binary(
+            1,
+            &encode(&Message::Sync(SyncMessage::Update(u.clone()))),
+            t0,
+        )
+        .unwrap();
+        b.pump(&mut room);
+        assert_eq!(b.text(), "二");
+        assert!(room.dirty);
+        // 同一个改动再来一遍：不转发。
+        room.binary(1, &encode(&Message::Sync(SyncMessage::Update(u))), t0)
+            .unwrap();
+        assert!(b.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn state_vector_in_any_order() {
+        use yrs::encoding::write::Write;
+        let t0 = Instant::now();
+        let mut room = RoomState::new("ctx_x", 1, snap("t", ""));
+        let mut a = Client::join(&mut room, 1, "甲");
+        room.control(1, Control::Seeded, t0);
+        let mut b = Client::join(&mut room, 2, "乙");
+        a.type_at(&mut room, "一", t0);
+        b.pump(&mut room);
+        b.type_at(&mut room, "二", t0);
+        room.tick(t0 + IDLE);
+        b.pump(&mut room);
+        assert!(b.last("save").is_some());
+        // 两个 client 倒过来编码：字节不一样，状态一样，照样要写。
+        let sv = b.doc.transact().state_vector();
+        let mut pairs: Vec<(ClientID, u32)> = sv.iter().map(|(c, k)| (*c, *k)).collect();
+        assert_eq!(pairs.len(), 2);
+        let natural = sv.encode_v1();
+        let encode_pairs = |pairs: &[(ClientID, u32)]| {
+            let mut buf = Vec::new();
+            buf.write_var(pairs.len() as u32);
+            for (c, k) in pairs {
+                buf.write_var(c.get());
+                buf.write_var(*k);
+            }
+            buf
+        };
+        if encode_pairs(&pairs) == natural {
+            pairs.reverse();
+        }
+        let reordered = encode_pairs(&pairs);
+        assert_ne!(reordered, natural);
+        let job = room.control(
+            2,
+            Control::Content {
+                sv: hex::encode(reordered),
+                body: "一二".into(),
+                title: None,
+                tags: None,
+                review_by: None,
+            },
+            t0,
+        );
+        assert!(job.is_some());
+    }
+
+    #[test]
     fn awareness_cleared_on_leave() {
         let t0 = Instant::now();
-        let mut room = RoomState::new("ctx_x", 1, "t", "");
+        let mut room = RoomState::new("ctx_x", 1, snap("t", ""));
         let a = Client::join(&mut room, 1, "甲");
         room.control(1, Control::Seeded, t0);
         let mut b = Client::join(&mut room, 2, "乙");
