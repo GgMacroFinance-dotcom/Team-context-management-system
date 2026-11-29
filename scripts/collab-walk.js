@@ -1,7 +1,8 @@
 // 两个人同时改一条（docs/editor.md E5 的验收：两个浏览器同时改同一条，都在、git 里提交对）。
 // 王审核、李审核各开一个浏览器，打开同一页，都点“和别人一起改”：
 // 同时打字，两边都看到对方打的字和光标；停手几秒写成一个提交，两个人改的都在文件里；
-// 撤销只撤自己的；一个人改标签，另一个人马上看到，点“改完了”马上写；房间外面先改了时停下、不覆盖。
+// 撤销只撤自己的；一个人改标签，另一个人马上看到，点“改完了”马上写；房间外面改了时没改的自动换成新版本，
+// 改了的先不写、列出不同，看过以后覆盖或者丢掉；服务重启（设了 TCMS_DATABASE_URL 时）以后接着写进去。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/collab-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -23,6 +24,19 @@ const git = (...args) => execFileSync('git', ['-C', repo, '-c', 'core.quotePath=
 const commits = () => Number(git('rev-list', '--count', 'HEAD').trim());
 const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
+// 重启服务（照 review-demo.sh 起服务的样子）：先强行停掉（像崩了一样），再起来。
+const listen = new URL(base).host;
+const stopServer = () => { try { execFileSync('pkill', ['-9', '-f', `tcms serve --listen ${listen}`]); } catch { /* 已经停了 */ } };
+function startServer() {
+  const bin = process.env.TCMS_BIN || path.join(__dirname, '..', 'target', 'debug', 'tcms');
+  const out = fs.openSync(path.join(demo, 'serve-restarted.log'), 'a');
+  const child = require('child_process').spawn(bin, ['serve', '--listen', listen], {
+    env: { ...process.env, TCMS_SCHEMA: 'tcms_demo', TCMS_REPO: repo, TCMS_ACTOR: 'demo', TCMS_GIT_EMAIL: 'review@example.com' },
+    detached: true, stdio: ['ignore', out, out],
+  });
+  child.unref();
+}
+const restartServer = () => stopServer();
 
 async function api(method, p, body, tok = tokA) {
   const r = await fetch(base + p, {
@@ -148,19 +162,77 @@ async function waitFile(test, what, ms = 15000) {
   await b.page.waitForFunction((id) => !document.querySelector(`section[data-item="${id}"] .tcms-body.editing`), MACRO, { timeout: 10000 });
   check(commits() === n1 + 1, '都写进去了再点“改完了”不多提交');
 
-  // 6. 房间外面先改了：停下，告诉房间里的人，不覆盖。
+  // 6. 房间外面改了，房间里没有没写进去的：两边自动换成现在的版本，不用点什么。
   await a.open();
   await b.open();
-  const rev = (await api('GET', `/api/items/${MACRO}`)).item.revision;
-  await api('POST', `/api/items/${MACRO}/edit`, { base_revision: rev, body: '房间外面改的。' });
-  const n2 = commits();
+  const outside = async (body) => {
+    const rev = (await api('GET', `/api/items/${MACRO}`)).item.revision;
+    await api('POST', `/api/items/${MACRO}/edit`, { base_revision: rev, body });
+  };
+  await outside('房间外面改的。');
+  await a.waitText('房间外面改的。');
+  await b.waitText('房间外面改的。');
+  check((await a.text()) === '房间外面改的。' && (await b.text()) === '房间外面改的。', '没改的时候两边自动换成房间外面改的');
+
+  // 7. 房间里改了还没写进去，房间外面又改了：先不写，列出不同；看过以后用房间里的覆盖。
+  let n2 = commits();
   await b.type('房间里改的。');
-  await a.waitState('停下了');
-  await b.waitState('停下了');
+  await a.waitText('房间里改的。');
+  await outside('外面第二次改的。');
+  await a.waitState('先不写进去');
+  await b.waitState('先不写进去');
   check((await a.section.locator('.note.err').textContent()).includes('房间外面先改了这一条'), '写明房间外面先改了');
-  await sleep(4000);
-  check(commits() === n2 && fileText().includes('房间外面改的。') && !fileText().includes('房间里改的'), '没有覆盖房间外面改的');
-  await shot(a, 'e5-collab-stale');
+  await a.section.locator('.outside-diff ins').first().waitFor();
+  const del = (await a.section.locator('.outside-diff del').allTextContents()).join('');
+  check(del.includes('外面第二次'), `列出了现在的版本有、这里没有的：${del}`);
+  await shot(a, 'e5-collab-outside');
+  // 先不写，接着能改。
+  await a.type('合上了。');
+  await b.waitText('合上了。');
+  await sleep(3500);
+  check(commits() === n2 + 1 && fileText().includes('外面第二次改的。'), '停着的时候不写进去，没有覆盖');
+  await a.section.getByRole('button', { name: '用这里的覆盖' }).click();
+  await a.waitState('已写进去');
+  await waitFile((t) => t.includes('房间外面改的。房间里改的。合上了。'), '房间里的正文');
+  check(commits() === n2 + 2 && !fileText().includes('外面第二次改的'), '看过以后用房间里的覆盖：一个提交');
+
+  // 8. 又这样一次，这回丢掉房间里改的：两边换成现在的版本，改了的那边列出之前的正文。
+  n2 = commits();
+  await b.type('不要了。');
+  await a.waitText('不要了。');
+  await outside('外面第三次改的。');
+  await b.waitState('先不写进去');
+  await b.section.getByRole('button', { name: '丢掉这里改的，从现在的版本开始' }).click();
+  await a.waitText('外面第三次改的。');
+  await b.waitText('外面第三次改的。');
+  check((await a.text()) === '外面第三次改的。' && (await b.text()) === '外面第三次改的。', '丢掉以后两边都是现在的版本');
+  await b.section.locator('.lost-note').waitFor();
+  check((await b.section.locator('.lost-note').textContent()).includes('不要了。'), '之前这里的正文列出来了');
+  await sleep(3500);
+  check(commits() === n2 + 1 && fileText().includes('外面第三次改的。'), '丢掉不提交');
+
+  // 9. 服务重启：没写进去的存在 PostgreSQL 里；断着的时候照样能打字；连上以后都写进去。
+  if (process.env.TCMS_DATABASE_URL) {
+    await a.open();
+    await b.open();
+    await b.type('重启前打的。');
+    await a.waitText('重启前打的。');
+    await sleep(1500);
+    n2 = commits();
+    restartServer();
+    await a.page.waitForFunction((id) => document.querySelector(`section[data-item="${id}"] .collab-state`)?.textContent.includes('正在重连'), MACRO, { timeout: 10000 });
+    await a.type('断着时打的。');
+    await sleep(1000);
+    startServer();
+    await a.waitState('已写进去', 30000);
+    await waitFile((t) => t.includes('外面第三次改的。重启前打的。断着时打的。'), '重启前、断着时打的', 20000);
+    check(commits() === n2 + 1, '服务重启以后接着写进去：一个提交');
+    check((await b.text()).includes('断着时打的。'), '另一边也收到断着时打的');
+    // 服务停着的时候浏览器连不上会记错误，是预期的。
+    for (let i = errors.length - 1; i >= 0; i--) if (/WebSocket|ERR_CONNECTION_REFUSED/.test(errors[i])) errors.splice(i, 1);
+  } else {
+    log('（没设 TCMS_DATABASE_URL，跳过服务重启那一步）');
+  }
 
   check(errors.length === 0, `控制台没有报错${errors.length ? '：' + errors.join('；') : ''}`);
   await browser.close();

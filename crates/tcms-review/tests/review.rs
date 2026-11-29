@@ -2213,4 +2213,69 @@ async fn collab_two_editors_one_commit() {
             .unwrap()
             .contains("外面改的。")
     );
+
+    // 索引跟上了，房间知道现在的内容；甲看过第 3 版，用房间里的覆盖：接着写，以第 3 版为底。
+    f.live.refresh().await.unwrap();
+    assert_eq!(b.until("stale", 5).await["current"], 3);
+    a.send_text(json!({"type": "overwrite", "revision": 3}))
+        .await;
+    assert_eq!(b.until("resumed", 5).await["revision"], 3);
+    a.until("save", 5).await;
+    let sv = a.sv();
+    a.send_text(json!({"type": "content", "sv": sv, "body": "再加一句。"}))
+        .await;
+    assert_eq!(b.until("saved", 10).await["revision"], 4);
+    assert_eq!(commits(&f), before + 3);
+    let epoch = a.texts.iter().find(|v| v["type"] == "joined").unwrap()["epoch"].clone();
+
+    // 服务重启：没写进去的每秒存进 PostgreSQL，新起的服务从存着的接着改（不用播种，同一代）。
+    a.type_text("重启前打的。").await;
+    // 最多隔一秒存一次：等一会儿，存着的就是打完以后的。
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let stored = f
+        .store
+        .load_collab_room(MACRO)
+        .await
+        .unwrap()
+        .expect("存进了 PostgreSQL");
+    assert_eq!(stored.revision, 4);
+    assert_eq!(format!("{:x}", stored.epoch), epoch.as_str().unwrap());
+    drop(a);
+    drop(b);
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    f.live.refresh().await.unwrap();
+    let app2 = router(f.live.clone(), f.writer.clone(), ReviewOptions::default());
+    tokio::spawn(async move { axum::serve(listener2, app2).await.unwrap() });
+    let mut c = CollabClient::connect(addr2, MACRO, &f.reviewer).await;
+    let joined = c.until("joined", 5).await;
+    assert_eq!(joined["seed"], false);
+    assert_eq!(joined["ready"], true);
+    assert_eq!(joined["epoch"], epoch);
+    // 文件页上标着这一条有没写进去的。
+    let page = get(&f, "/api/files/role-macro/%E6%95%B0%E6%8D%AE%E6%BA%90.md").await;
+    let item = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == MACRO)
+        .unwrap()
+        .clone();
+    assert_eq!(item["collab"]["pending"], true, "{item}");
+    c.until("save", 10).await;
+    assert!(c.text().ends_with("再加一句。重启前打的。"), "{}", c.text());
+    let sv = c.sv();
+    c.send_text(json!({"type": "content", "sv": sv, "body": "再加一句。重启前打的。"}))
+        .await;
+    assert_eq!(c.until("saved", 10).await["revision"], 5);
+    // 写进去了：存着的删掉。
+    let mut gone = false;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if f.store.load_collab_room(MACRO).await.unwrap().is_none() {
+            gone = true;
+            break;
+        }
+    }
+    assert!(gone, "写进去以后删掉存着的");
 }

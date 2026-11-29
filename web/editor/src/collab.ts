@@ -8,6 +8,11 @@
 // - 不用点保存：服务端停手几秒问要 Markdown（`save`），从 Yjs 文档转出来回 `content`，带上状态向量；
 //   写好了大家都收到 `saved`。点“改完了”是让服务端马上写（`flush`）。
 // - 撤销、重做只撤自己的（y-prosemirror 的 undo 插件），不撤别人的。
+// - 断线了编辑器照样能打字，过一会儿自动重连（`joined` 里的 `epoch` 是房间里那份文档的“代”）：
+//   - 同一代：手里这份接着同步，断线期间改的补上去；
+//   - 房间空了要播种、手里这份又是从同一版改出来的：整份发过去当种子；
+//   - 别的情况（房间外面改了、丢掉了房间里的）：换一份新的，断线期间改的没接上时交给 `onLost`。
+// - 房间外面先改了（`stale`）：先不写，接着能改；`overwrite` 看过现在的版本、用房间里的覆盖，`discard` 丢掉房间里的。
 //
 // 转 Markdown、播种这两步不碰网络，在 Node 里测（test/collab.test.ts）；连服务端的在 scripts/collab-walk.js 里测。
 
@@ -45,11 +50,13 @@ export type CollabStatus =
   /** 可以改了。`editors` 是进来时房间里已经有的人。 */
   | { state: "live"; revision: number; editors: string[] }
   | { state: "saved"; revision: number; commit: string | null; by: string }
-  /** 房间外面先改了（推送、批准提议、别处改单条），不再自动写。 */
-  | { state: "stale"; current: number | null }
+  /** 房间外面先改了（推送、批准提议、别处改单条），先不写。`gone` 是这一条不生效了。 */
+  | { state: "stale"; current: number | null; gone: boolean }
+  /** 连接断了，正在重连（编辑器照样能打字）。 */
+  | { state: "reconnecting"; attempt: number; reason: string }
   /** 写提交出了错，过一会儿再试。 */
   | { state: "error"; message: string }
-  /** 连接断了，`code`、`reason` 是关闭的原因码和说明。 */
+  /** 连不上了，不再重连（令牌不对、没有这一条、消息不对）。`code`、`reason` 是关闭的原因码和说明。 */
   | { state: "closed"; code: number; reason: string };
 
 export interface CollabOptions {
@@ -66,6 +73,8 @@ export interface CollabOptions {
   onMeta?: (m: Meta) => void;
   /** 房间里另外还有谁（看 awareness，进来、走了都会调）。 */
   onPeople?: (names: string[]) => void;
+  /** 重连以后换了一份文档，手里那份改了的没接上：给出那份的正文，让人复制。 */
+  onLost?: (markdown: string) => void;
 }
 
 export interface Collab {
@@ -78,6 +87,10 @@ export interface Collab {
   markdown(): string;
   /** 让服务端马上写提交，不等停手。 */
   flush(): void;
+  /** 房间外面先改了以后：看过现在的第 `revision` 版，用房间里的接着写。 */
+  overwrite(revision: number): void;
+  /** 房间外面先改了以后：丢掉房间里改的，从现在的版本开始。 */
+  discard(): void;
   focus(): void;
   destroy(): void;
 }
@@ -136,67 +149,120 @@ const selectionBuilder = () => ({ class: "ProseMirror-yjs-selection" });
 
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
+/** 不再重连的关闭原因码：令牌不对、没有这一条、消息不对。 */
+const FINAL = new Set([4001, 4004, 1008]);
+/** 服务端让重新连（换成现在的版本）。 */
+const RELOAD = 4009;
+/** 断线以后隔多久重连（毫秒），之后都按最后一个。 */
+const BACKOFF = [500, 1000, 2000, 4000, 8000];
+
+/** 一份 Yjs 文档和打开的编辑器。重连时同一代接着用，换了一代就整份换掉。 */
+interface Session {
+  ydoc: Y.Doc;
+  fragment: Y.XmlFragment;
+  metaMap: Y.Map<unknown>;
+  awareness: awarenessProtocol.Awareness;
+  view: EditorView | null;
+  /** 房间里那份文档的代（服务端给的）。 */
+  epoch: string | null;
+  /** 这份内容是从第几版改出来的（写进去、覆盖以后跟着变）。 */
+  base: number;
+  /** 打开以后（或者上一次写好以后）有改动。 */
+  pending: boolean;
+}
+
+const syncFrame = (write: (e: encoding.Encoder) => void) => {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MSG_SYNC);
+  write(e);
+  return encoding.toUint8Array(e);
+};
+
 /** 在 `el` 里打开一条来和别人一起改。 */
 export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
   const status = options.onStatus ?? (() => {});
-  const ydoc = new Y.Doc();
-  const fragment = ydoc.getXmlFragment(FRAGMENT);
-  const metaMap = ydoc.getMap(META);
-  const awareness = new awarenessProtocol.Awareness(ydoc);
-  awareness.setLocalStateField("user", options.user);
-  let view: EditorView | null = null;
-  let closed = false;
+  let destroyed = false;
+  let ws: WebSocket | null = null;
+  let attempt = 0;
+  let revision = 0;
+  let editors: string[] = [];
+  let ready = false;
+  let synced = false;
 
-  const ws = new WebSocket(options.url);
-  ws.binaryType = "arraybuffer";
   const send = (data: Uint8Array | string) => {
-    if (ws.readyState === WebSocket.OPEN) ws.send(data as string | ArrayBufferView<ArrayBuffer>);
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(data as string | ArrayBufferView<ArrayBuffer>);
   };
   const json = (v: unknown) => send(JSON.stringify(v));
 
-  // 自己这边的改动、光标发给服务端。
-  ydoc.on("update", (update: Uint8Array, origin: unknown) => {
-    if (origin === REMOTE) return;
-    const e = encoding.createEncoder();
-    encoding.writeVarUint(e, MSG_SYNC);
-    syncProtocol.writeUpdate(e, update);
-    send(encoding.toUint8Array(e));
-  });
-  awareness.on("update", ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
-    if (origin === REMOTE) return;
-    const e = encoding.createEncoder();
-    encoding.writeVarUint(e, MSG_AWARENESS);
-    encoding.writeVarUint8Array(e, awarenessProtocol.encodeAwarenessUpdate(awareness, [...added, ...updated, ...removed]));
-    send(encoding.toUint8Array(e));
-  });
-  metaMap.observe((_e, tr) => {
-    if (!tr.local) options.onMeta?.(metaOf(ydoc));
-  });
-  // 打开以后谁改了都算（播种、同步过来的不算）。
-  let pending = false;
-  ydoc.on("update", () => {
-    if (view) pending = true;
-  });
-  awareness.on("change", () => {
-    const names: string[] = [];
-    awareness.getStates().forEach((s, client) => {
-      const n = (s as { user?: { name?: unknown } }).user?.name;
-      if (client !== ydoc.clientID && typeof n === "string") names.push(n);
+  function newSession(): Session {
+    const ydoc = new Y.Doc();
+    const awareness = new awarenessProtocol.Awareness(ydoc);
+    awareness.setLocalStateField("user", options.user);
+    const x: Session = {
+      ydoc,
+      fragment: ydoc.getXmlFragment(FRAGMENT),
+      metaMap: ydoc.getMap(META),
+      awareness,
+      view: null,
+      epoch: null,
+      base: 0,
+      pending: false,
+    };
+    // 自己这边的改动、光标发给服务端（换掉了的那份不发）。打开以后谁改了都算有改动。
+    ydoc.on("update", (update: Uint8Array, origin: unknown) => {
+      if (x !== s) return;
+      if (x.view) x.pending = true;
+      if (origin !== REMOTE) send(syncFrame((e) => syncProtocol.writeUpdate(e, update)));
     });
-    options.onPeople?.(names);
-  });
+    awareness.on("update", ({ added, updated, removed }: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) => {
+      if (x !== s || origin === REMOTE) return;
+      const e = encoding.createEncoder();
+      encoding.writeVarUint(e, MSG_AWARENESS);
+      encoding.writeVarUint8Array(e, awarenessProtocol.encodeAwarenessUpdate(awareness, [...added, ...updated, ...removed]));
+      send(encoding.toUint8Array(e));
+    });
+    x.metaMap.observe((_e, tr) => {
+      if (x === s && !tr.local) options.onMeta?.(metaOf(ydoc));
+    });
+    awareness.on("change", () => {
+      if (x !== s) return;
+      const names: string[] = [];
+      awareness.getStates().forEach((st, client) => {
+        const n = (st as { user?: { name?: unknown } }).user?.name;
+        if (client !== ydoc.clientID && typeof n === "string") names.push(n);
+      });
+      options.onPeople?.(names);
+    });
+    return x;
+  }
+  let s: Session = newSession();
 
-  let revision = 0;
-  let editors: string[] = [];
+  // 先拆编辑器：y-prosemirror 的插件拆的时候不再听文档、光标的变化，免得后面几步还去更新拆掉的编辑器。
+  function drop(x: Session) {
+    x.view?.destroy();
+    x.view = null;
+    x.awareness.destroy();
+    x.ydoc.destroy();
+  }
+
+  // 换一份新的文档（房间换了一代）。手里那份改了的没接上，交给 onLost。
+  function replace() {
+    const old = s;
+    const lost = old.view && old.pending ? fragmentMarkdown(old.ydoc) : null;
+    s = newSession();
+    drop(old);
+    if (lost !== null) options.onLost?.(lost);
+  }
+
   function open() {
-    if (view || closed) return;
-    const { doc, mapping } = initProseMirrorDoc(fragment, schema);
-    view = new EditorView(el, {
+    if (s.view || destroyed) return;
+    const { doc, mapping } = initProseMirrorDoc(s.fragment, schema);
+    s.view = new EditorView(el, {
       state: EditorState.create({
         doc,
         plugins: [
-          ySyncPlugin(fragment, { mapping }),
-          yCursorPlugin(awareness, { cursorBuilder, selectionBuilder }),
+          ySyncPlugin(s.fragment, { mapping }),
+          yCursorPlugin(s.awareness, { cursorBuilder, selectionBuilder }),
           yUndoPlugin(),
           assetsPlugin(options.assets ?? null),
           mentionPlugin(options.mentions ?? null),
@@ -209,20 +275,18 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
       }),
       attributes: { class: "tcms-body editing collab", spellcheck: "false" },
     });
-    options.onMeta?.(metaOf(ydoc));
+    options.onMeta?.(metaOf(s.ydoc));
     status({ state: "live", revision, editors });
   }
 
-  ws.onopen = () => json({ type: "hello", token: options.token });
-  ws.onmessage = (ev) => {
-    if (typeof ev.data === "string") return control(JSON.parse(ev.data));
-    const d = decoding.createDecoder(new Uint8Array(ev.data as ArrayBuffer));
+  function onBinary(data: ArrayBuffer) {
+    const d = decoding.createDecoder(new Uint8Array(data));
     while (decoding.hasContent(d)) {
       const kind = decoding.readVarUint(d);
       if (kind === MSG_SYNC) {
         const e = encoding.createEncoder();
         encoding.writeVarUint(e, MSG_SYNC);
-        const t = syncProtocol.readSyncMessage(d, e, ydoc, REMOTE);
+        const t = syncProtocol.readSyncMessage(d, e, s.ydoc, REMOTE);
         if (encoding.length(e) > 1) send(encoding.toUint8Array(e));
         // 收到了服务端的整份内容：可以打开了（还在等播种时，等 ready）。
         if (t === syncProtocol.messageYjsSyncStep2) {
@@ -230,39 +294,79 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
           if (ready) open();
         }
       } else if (kind === MSG_AWARENESS) {
-        awarenessProtocol.applyAwarenessUpdate(awareness, decoding.readVarUint8Array(d), REMOTE);
+        awarenessProtocol.applyAwarenessUpdate(s.awareness, decoding.readVarUint8Array(d), REMOTE);
       } else {
         return;
       }
     }
-  };
-  ws.onclose = (ev) => {
-    if (closed) return;
-    closed = true;
-    view?.setProps({ editable: () => false });
-    status({ state: "closed", code: ev.code, reason: ev.reason });
-  };
+  }
 
-  let ready = false;
-  let synced = false;
+  function connect() {
+    if (destroyed) return;
+    ready = false;
+    synced = false;
+    const w = new WebSocket(options.url);
+    w.binaryType = "arraybuffer";
+    ws = w;
+    w.onopen = () => w.send(JSON.stringify({ type: "hello", token: options.token }));
+    w.onmessage = (ev) => {
+      if (ws !== w) return;
+      if (typeof ev.data === "string") control(JSON.parse(ev.data));
+      else onBinary(ev.data as ArrayBuffer);
+    };
+    w.onclose = (ev) => {
+      if (ws !== w || destroyed) return;
+      ws = null;
+      if (FINAL.has(ev.code)) {
+        destroyed = true;
+        s.view?.setProps({ editable: () => false });
+        status({ state: "closed", code: ev.code, reason: ev.reason });
+        return;
+      }
+      // 断了：编辑器照样能打字，连上以后接着同步。服务端让重新连的马上连。
+      const delay = ev.code === RELOAD ? 0 : BACKOFF[Math.min(attempt, BACKOFF.length - 1)];
+      attempt++;
+      status({ state: "reconnecting", attempt, reason: ev.reason });
+      setTimeout(connect, delay);
+    };
+  }
+
   function control(m: Record<string, unknown>) {
     switch (m.type) {
       case "joined": {
+        attempt = 0;
         revision = Number(m.revision);
         editors = (m.editors as string[]) ?? [];
         ready = Boolean(m.ready);
+        const epoch = String(m.epoch ?? "");
         if (m.seed) {
-          seed(ydoc, String(m.body ?? ""), {
-            title: String(m.title ?? ""),
-            tags: (m.tags as string[]) ?? [],
-            review_by: String(m.review_by ?? ""),
-          });
+          if (s.view && s.base === revision) {
+            // 房间空了，手里这份就是从这一版改出来的：整份发过去当种子，断线期间改的也在。
+            send(syncFrame((e) => syncProtocol.writeUpdate(e, Y.encodeStateAsUpdate(s.ydoc))));
+          } else {
+            if (s.view) replace();
+            seed(s.ydoc, String(m.body ?? ""), {
+              title: String(m.title ?? ""),
+              tags: (m.tags as string[]) ?? [],
+              review_by: String(m.review_by ?? ""),
+            });
+          }
+          s.epoch = epoch;
+          s.base = revision;
           json({ type: "seeded" });
           ready = true;
-          open();
-        } else if (!ready) {
-          status({ state: "waiting", editors });
+          if (s.view) status({ state: "live", revision, editors });
+          else open();
+        } else {
+          // 换了一代：手里那份不能接着同步（内容会重复），换一份新的。
+          if (s.view && s.epoch !== epoch) replace();
+          s.epoch = epoch;
+          s.base = revision;
+          if (!ready) status({ state: "waiting", editors });
+          else if (s.view) status({ state: "live", revision, editors });
         }
+        // 重连以后别人那里我的光标清掉了：再发一遍。
+        s.awareness.setLocalState(s.awareness.getLocalState());
         break;
       }
       case "ready":
@@ -271,17 +375,21 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
         if (synced) open();
         break;
       case "save":
-        json({ type: "content", sv: hex(Y.encodeStateVector(ydoc)), body: fragmentMarkdown(ydoc), ...metaOf(ydoc) });
+        json({ type: "content", sv: hex(Y.encodeStateVector(s.ydoc)), body: fragmentMarkdown(s.ydoc), ...metaOf(s.ydoc) });
         break;
       case "saved":
         revision = Number(m.revision);
-        pending = false;
+        s.base = revision;
+        s.pending = false;
         status({ state: "saved", revision, commit: (m.commit as string) ?? null, by: String(m.by ?? "") });
         break;
       case "stale":
-        // 不再写进去了：编辑器也不让打字，免得以为还在存。
-        view?.setProps({ editable: () => false });
-        status({ state: "stale", current: (m.current as number | null) ?? null });
+        status({ state: "stale", current: (m.current as number | null) ?? null, gone: Boolean(m.gone) });
+        break;
+      case "resumed":
+        revision = Number(m.revision);
+        s.base = revision;
+        status({ state: "live", revision, editors });
         break;
       case "error":
         status({ state: "error", message: String(m.message ?? "") });
@@ -290,27 +398,27 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
   }
 
   status({ state: "connecting" });
+  connect();
   return {
     setMeta(m) {
-      ydoc.transact(() => {
-        for (const [k, v] of Object.entries(m)) metaMap.set(k, v);
+      s.ydoc.transact(() => {
+        for (const [k, v] of Object.entries(m)) s.metaMap.set(k, v);
       });
     },
-    meta: () => metaOf(ydoc),
-    pending: () => pending,
-    markdown: () => fragmentMarkdown(ydoc),
+    meta: () => metaOf(s.ydoc),
+    pending: () => s.pending,
+    markdown: () => fragmentMarkdown(s.ydoc),
     flush: () => json({ type: "flush" }),
-    focus: () => view?.focus(),
+    overwrite: (r) => json({ type: "overwrite", revision: r }),
+    discard: () => json({ type: "discard" }),
+    focus: () => s.view?.focus(),
     destroy() {
-      if (closed && !view) return;
-      closed = true;
-      // 先拆编辑器：y-prosemirror 的插件拆的时候不再听文档、光标的变化，免得下面几步还去更新拆掉的编辑器。
-      view?.destroy();
-      view = null;
-      awareness.setLocalState(null);
-      ws.close(1000);
-      awareness.destroy();
-      ydoc.destroy();
+      if (destroyed && !s.view) return;
+      destroyed = true;
+      const w = ws;
+      ws = null;
+      w?.close(1000);
+      drop(s);
     },
   };
 }

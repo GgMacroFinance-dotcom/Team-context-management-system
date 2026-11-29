@@ -672,6 +672,21 @@ pub(crate) async fn file(State(state): State<AppState>, Path(path): Path<String>
         return Err(not_found("个文件", &path));
     };
     let parsed = tcms_core::parse_file(&path, &text);
+    // 一起改的（`docs/editor.md` E5）：房间里有谁、有没有没写进去的（服务重启前存进 PostgreSQL 的也算）。
+    let stored: HashSet<String> = state
+        .live
+        .store()
+        .collab_room_items()
+        .await
+        .map_err(store_error)?
+        .into_iter()
+        .collect();
+    let collab = |id: Option<&str>| {
+        let id = id?;
+        let (editors, pending) = state.collab.status(id).unwrap_or_default();
+        let pending = pending || stored.contains(id);
+        (pending || !editors.is_empty()).then(|| json!({"editors": editors, "pending": pending}))
+    };
     let items: Vec<Value> = parsed
         .items
         .iter()
@@ -685,7 +700,7 @@ pub(crate) async fn file(State(state): State<AppState>, Path(path): Path<String>
                 "id": id, "revision": revision, "kind": it.kind.as_str(), "title": it.title,
                 "body": it.body, "tags": it.tags, "owner": it.owner, "review_by": it.review_by,
                 "supersedes": it.supersedes.as_ref().map(|s| s.as_str()), "line": it.line,
-                "span": [it.span.0, it.span.1],
+                "span": [it.span.0, it.span.1], "collab": collab(id.as_deref()),
             })
         })
         .collect();
