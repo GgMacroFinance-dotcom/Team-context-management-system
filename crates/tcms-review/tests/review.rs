@@ -1967,3 +1967,250 @@ async fn proposals_on_file_page() {
     // 新建的那条还在它的页上。
     assert_eq!(on(&get(&f, &file("role-macro/事实.md")).await), [create]);
 }
+
+/// 多人同时改（`docs/editor.md` E5）用的一个连接：自己有一份 Yjs 文档，收服务端的同步消息、回该回的。
+struct CollabClient {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    doc: yrs::Doc,
+    texts: Vec<Value>,
+}
+
+mod collab_proto {
+    pub use yrs::encoding::read::Cursor;
+    pub use yrs::sync::{Message, MessageReader, SyncMessage};
+    pub use yrs::updates::decoder::{Decode, DecoderV1};
+    pub use yrs::updates::encoder::Encode;
+    pub use yrs::{GetString, ReadTxn, Text, Transact, Update};
+}
+
+impl CollabClient {
+    async fn connect(addr: std::net::SocketAddr, item: &str, token: &str) -> Self {
+        use futures_util::SinkExt;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/collab/{item}"))
+            .await
+            .expect("连上");
+        ws.send(tokio_tungstenite::tungstenite::Message::text(
+            json!({"type": "hello", "token": token}).to_string(),
+        ))
+        .await
+        .unwrap();
+        Self {
+            ws,
+            doc: yrs::Doc::new(),
+            texts: vec![],
+        }
+    }
+
+    async fn send_bin(&mut self, b: Vec<u8>) {
+        use futures_util::SinkExt;
+        self.ws
+            .send(tokio_tungstenite::tungstenite::Message::binary(b))
+            .await
+            .unwrap();
+    }
+
+    async fn send_text(&mut self, v: Value) {
+        use futures_util::SinkExt;
+        self.ws
+            .send(tokio_tungstenite::tungstenite::Message::text(v.to_string()))
+            .await
+            .unwrap();
+    }
+
+    /// 收消息，直到收到一条 `type` 是 `kind` 的文字消息（同步消息照常处理），最多等 `secs` 秒。
+    async fn until(&mut self, kind: &str, secs: u64) -> Value {
+        use collab_proto::*;
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as M;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let m = tokio::time::timeout_at(deadline, self.ws.next())
+                .await
+                .unwrap_or_else(|_| panic!("等 {kind} 等超时了：{:?}", self.texts))
+                .expect("连接断了")
+                .unwrap();
+            match m {
+                M::Text(t) => {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    self.texts.push(v.clone());
+                    if v["type"] == kind {
+                        return v;
+                    }
+                }
+                M::Binary(b) => {
+                    let mut replies = vec![];
+                    {
+                        let mut d = DecoderV1::new(Cursor::new(&b));
+                        for m in MessageReader::new(&mut d) {
+                            match m.unwrap() {
+                                Message::Sync(SyncMessage::SyncStep1(sv)) => {
+                                    let u = self.doc.transact().encode_state_as_update_v1(&sv);
+                                    replies
+                                        .push(Message::Sync(SyncMessage::SyncStep2(u)).encode_v1());
+                                }
+                                Message::Sync(
+                                    SyncMessage::SyncStep2(u) | SyncMessage::Update(u),
+                                ) => {
+                                    self.doc
+                                        .transact_mut()
+                                        .apply_update(Update::decode_v1(&u).unwrap())
+                                        .unwrap();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    for r in replies {
+                        self.send_bin(r).await;
+                    }
+                }
+                M::Close(c) => panic!("连接关了：{c:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// 接在最后打字，发给服务端。
+    async fn type_text(&mut self, s: &str) {
+        use collab_proto::*;
+        let u = {
+            let t = self.doc.get_or_insert_text("t");
+            let at = t.get_string(&self.doc.transact()).len() as u32;
+            let before = self.doc.transact().state_vector();
+            t.insert(&mut self.doc.transact_mut(), at, s);
+            self.doc.transact().encode_state_as_update_v1(&before)
+        };
+        self.send_bin(Message::Sync(SyncMessage::Update(u)).encode_v1())
+            .await;
+    }
+
+    fn text(&self) -> String {
+        use collab_proto::*;
+        let t = self.doc.get_or_insert_text("t");
+        t.get_string(&self.doc.transact())
+    }
+
+    fn sv(&self) -> String {
+        use collab_proto::*;
+        hex::encode(self.doc.transact().state_vector().encode_v1())
+    }
+
+    /// 等连接被关掉，返回关的原因码。
+    async fn closed(&mut self) -> u16 {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as M;
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), self.ws.next())
+                .await
+                .expect("等关闭等超时了")
+            {
+                Some(Ok(M::Close(Some(c)))) => return c.code.into(),
+                Some(Ok(_)) => continue,
+                other => panic!("没有正常关：{other:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn collab_two_editors_one_commit() {
+    let Some(f) = fixture().await else { return };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = f.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // 令牌不对、agent 的令牌：关掉，4001。没有这一条：4004。
+    let mut bad = CollabClient::connect(addr, MACRO, "tcms_nope").await;
+    assert_eq!(bad.closed().await, 4001);
+    let mut agent = CollabClient::connect(addr, MACRO, &f.agent_secret).await;
+    assert_eq!(agent.closed().await, 4001);
+    let mut ghost =
+        CollabClient::connect(addr, "ctx_01JDX4M6Q8ZZZZZZZZZZZZZZZZ", &f.reviewer).await;
+    assert_eq!(ghost.closed().await, 4004);
+    // 别的网站的页面连不进来。
+    let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+        format!("ws://{addr}/collab/{MACRO}"),
+    )
+    .unwrap();
+    req.headers_mut()
+        .insert("Origin", "http://evil.example".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(req).await.is_err());
+
+    let (_, second) = f
+        .store
+        .create_reviewer_token("李审核", None, "test")
+        .await
+        .unwrap();
+    let before = commits(&f);
+
+    // 甲先进来，播种。
+    let mut a = CollabClient::connect(addr, MACRO, &f.reviewer).await;
+    let joined = a.until("joined", 5).await;
+    assert_eq!(joined["seed"], true);
+    assert_eq!(joined["revision"], 1);
+    assert_eq!(joined["body"], "CPI 用国家统计局的数。");
+    // 乙后进来，等着。
+    let mut b = CollabClient::connect(addr, MACRO, &second).await;
+    assert_eq!(b.until("joined", 5).await["seed"], false);
+    a.type_text("CPI 用国家统计局的数。").await;
+    a.send_text(json!({"type": "seeded"})).await;
+    b.until("ready", 5).await;
+    // 乙收到播的种，接着写；甲收到乙写的。
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    b.type_text("PPI 也是。").await;
+    // 停手 3 秒以后，问最后改的人（乙）要 Markdown。
+    b.until("save", 10).await;
+    assert_eq!(b.text(), "CPI 用国家统计局的数。PPI 也是。");
+    let sv = b.sv();
+    b.send_text(
+        json!({"type": "content", "sv": sv, "body": "CPI 用国家统计局的数。\n\nPPI 也是。"}),
+    )
+    .await;
+    let saved = a.until("saved", 10).await;
+    assert_eq!(saved["revision"], 2);
+    assert_eq!(saved["by"], "李审核");
+    assert_eq!(a.text(), "CPI 用国家统计局的数。PPI 也是。");
+    b.until("saved", 5).await;
+
+    // 一个提交，提交者是乙，正文是问到的 Markdown。
+    assert_eq!(commits(&f), before + 1);
+    let text = head_text(&f, "role-macro/数据源.md").unwrap();
+    assert!(
+        text.contains("CPI 用国家统计局的数。\n\nPPI 也是。"),
+        "{text}"
+    );
+    let author = git(&f.path, &["log", "-1", "--format=%an"]);
+    assert_eq!(author.trim(), "李审核");
+
+    // 房间外面又有人改了这一条：再写的时候停下，告诉房间里的人。
+    f.live.refresh().await.unwrap();
+    let r = post(
+        &f,
+        &format!("/api/items/{MACRO}/edit"),
+        json!({"base_revision": 2, "body": "外面改的。"}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    a.type_text("再加一句。").await;
+    a.send_text(json!({"type": "flush"})).await;
+    a.until("save", 5).await;
+    let sv = a.sv();
+    a.send_text(json!({"type": "content", "sv": sv, "body": "再加一句。"}))
+        .await;
+    let stale = b.until("stale", 10).await;
+    assert_eq!(stale["current"], 3);
+    assert_eq!(commits(&f), before + 2, "只多了外面那一个提交");
+    assert!(
+        head_text(&f, "role-macro/数据源.md")
+            .unwrap()
+            .contains("外面改的。")
+    );
+}

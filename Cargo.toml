@@ -36,7 +36,7 @@ gix = { version = "0.90", default-features = false }
 sqlx = { version = "0.9", default-features = false }
 tantivy = { version = "0.27", default-features = false }
 rmcp = { version = "3.11", default-features = false }
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "ws"] }
 http = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "io-std", "io-util", "process"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -44,6 +44,7 @@ tempfile = "3"
 similar = "2"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 http-body-util = "0.1"
+yrs = { version = "0.28.1", features = ["sync"] }
 tikv-jemallocator = { version = "0.7", features = ["background_threads"] }
 
 [workspace.lints.rust]

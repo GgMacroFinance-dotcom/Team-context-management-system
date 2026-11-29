@@ -57,6 +57,14 @@ impl ApiError {
         &self.message
     }
 
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub(crate) fn current(&self) -> Option<i32> {
+        self.current
+    }
+
     pub(crate) fn with_current(mut self, current: i32) -> Self {
         self.current = Some(current);
         self

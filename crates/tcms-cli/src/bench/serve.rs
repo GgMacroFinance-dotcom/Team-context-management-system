@@ -13,6 +13,8 @@
 //! - 整页保存一次（编辑器用，和批准一样排队、提交、增量索引；倒过来排、改一条正文）。不设门槛，和批准一条比。
 //! - 传一个附件（编辑器里的图片，100 KB，排队、提交、索引跟上）和取一个附件（审核页 `GET /api/assets/…` 做的事：
 //!   打开仓库、找 HEAD、顺着路径读出来）。不设门槛。
+//! - 多人同时改一条（编辑器 E5）：一个房间 10 个人，接着 1 万字的正文打字，服务端收到一个改动、用到自己的文档上、
+//!   转发给别人要多久（不经过网络）。不设门槛。
 
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -27,6 +29,9 @@ use tcms_git::{Author, ContextRepo, FileEdit};
 use tcms_store::{ALL_PROJECTS, NewToken, Store};
 use tcms_write::{AcceptOptions, Committer, ItemEdit, PageItem, PageSave};
 use tokio::io::AsyncReadExt;
+
+/// 多人同时改的基准里一个房间几个人。
+const RELAY_PEERS: usize = 10;
 
 use super::data::{Gen, file_path, make_repo};
 use super::{Percentiles, ms, percentiles, rss_kb, temp_schema};
@@ -113,6 +118,11 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
         ms(m.read_asset.p95)
     );
     println!(
+        "  多人同时改，转发一个改动（{RELAY_PEERS} 人）中位数 {:>6.3} 毫秒   p95 {:>6.3} 毫秒   不设门槛",
+        ms(m.relay.p50),
+        ms(m.relay.p95)
+    );
+    println!(
         "  加一个文件到服务里搜得到            {:>8.1} 毫秒（其中 tcms reindex {:.1} 毫秒）   门槛 {:.0} 毫秒",
         ms(m.swap),
         ms(m.reindex),
@@ -180,6 +190,7 @@ struct Measured {
     save_file: Percentiles,
     add_asset: Percentiles,
     read_asset: Percentiles,
+    relay: Percentiles,
     reindex: Duration,
     swap: Duration,
     rss_served: Option<u64>,
@@ -526,6 +537,9 @@ async fn measure(
         ensure!(bytes.len() > 100 * 1024, "附件读得不对");
     }
 
+    // 多人同时改：一个房间 10 个人，转发一个改动。
+    let relay = tcms_review::relay_bench(RELAY_PEERS, requests);
+
     client.cancel().await.context("断开 MCP")?;
     if tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
@@ -546,6 +560,7 @@ async fn measure(
         save_file: percentiles(save_file),
         add_asset: percentiles(add_asset),
         read_asset: percentiles(read_asset),
+        relay: percentiles(relay),
         reindex,
         swap: swaps[0],
         rss_served,
