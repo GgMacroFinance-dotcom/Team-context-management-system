@@ -213,3 +213,9 @@ li.ProseMirror-selectednode { outline: none; }
 .slash-item.on, .slash-item:hover { background: var(--badge); }
 .new-item { border-style: dashed; }
 .page-tools { margin-bottom: 16px; }
+.item-head { display: flex; align-items: center; gap: 6px; }
+.drag-handle { cursor: grab; color: var(--muted); user-select: none; padding: 0 2px; font-size: 14px; letter-spacing: -2px; }
+.item-section.dragging { opacity: .5; }
+.item-section.drop-before { box-shadow: inset 0 3px 0 var(--accent); }
+.item-section.drop-after { box-shadow: inset 0 -3px 0 var(--accent); }
+.new-file { margin-top: 16px; align-items: center; }
