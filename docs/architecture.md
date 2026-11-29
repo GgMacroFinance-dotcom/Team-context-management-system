@@ -129,6 +129,19 @@ Item: ctx_01JDX4M6Q8...
 Edited-by: 王审核（tok_01JDX4...）
 ```
 
+**人在编辑器里整页保存**（`crates/tcms-write/src/save_file.rs`，`docs/editor.md` E2）：一次请求给出保存后文件里的全部条目（按先后排）和要归档的条目。和改单条一样排队、带到 HEAD；每一条都要带打开时的版本号，有一条落后了就整页停下（`stale`，回答里带 `item`）；文件里现在的每一条都要写到，多出打开时没有的条目（别人刚加的）也停下（`file_changed`），不会因为没写到就当成归档。文件用 `tcms_core::edit::rewrite` 重写：第一条之前的东西和没改的条目逐字节不动、只挪位置，改了的和新加的照规范写法写；文件里有没 id 的条目、条目之间有不属于任何一条的内容时不写。新加的条目在这里拿到 id，类型不给时用文件开头的默认值。只挪位置不算改内容，版本号不变。记审计 `file.edit`（目标是文件路径）。提交信息：
+
+```text
+人改整页：role-macro/口径.md（加 1 条，归档 1 条，排顺序）
+
+Added: ctx_01JDX4M6Q8...
+Archived: ctx_01JDX4M6Q8...
+File: role-macro/口径.md
+Edited-by: 王审核（tok_01JDX4...）
+```
+
+索引到新提交时都发变更通知，没有变更（只挪了位置）也发；服务看变更序号和索引到的提交，有一样变了就重建，这样 `files/{path}` 读的总是最新的提交。
+
 **人直接改**：在服务器上改、或者推到远端。推到远端的，服务定时、或者收到远端的推送通知（webhook）时拉下来（下面“远端”），新标题补上 id，重建改动部分的索引；在服务器上直接改的，提交以后运行 `tcms reindex` 或重启服务。本地文件监听（notify）还没做。
 
 **只有一个写入方**：一个 schema 同一时间只处理一条提议（上面第 1 步），所以命令行和服务同时批准也不会丢提交（测试里 4 个进程、每个进程同时批准 3 条，12 个提交都在 HEAD 的历史上；去掉锁时测试会失败）。提交前先拉远端；git 合并不了时，这条提议还是待审核，等人合并，不强推。
@@ -185,7 +198,7 @@ Edited-by: 王审核（tok_01JDX4...）
   | `tokens` | 令牌 id（`tok_` 加 ULID）、种类（`agent` 或 `reviewer`）、名字、令牌的 SHA-256、岗位（只有 `agent` 有，约束保证）、团队、能声明的项目（`*` 是任何项目）、发的时间、过期时间、吊销时间。两种令牌互不通用：核对 MCP 的令牌只认 `agent`，审核页只认 `reviewer` |
   | `item_uses` | 条目被 agent 用了几次：条目 id、日期（UTC）、岗位、次数，一天一个岗位一行（2026-11-24，迁移 `0006_item_uses.sql`）。找用得多的晋升候选用（第 3 节），只留 90 天 |
   | `affine_*`（已删） | 和 AFFiNE 同步用的五张表（迁移 `0007` 到 `0009`，2026-11-24 到 11-26），2026-11-28 不再接 AFFiNE，迁移 `0010_drop_affine.sql` 删掉。前三个迁移留着，已经跑过的库按顺序接着跑 |
-  | `audit` | 谁在什么时候做了什么（提议、批准、拒绝、令牌增删）。第 3 步记发令牌和吊销，第 4 步加提议、接受、拒绝，第 5 步加人在审核页改单条（`item.edit`）。和 AFFiNE 同步时记过的 `affine.*`（2026-11-24 到 11-28）留在已有的库里，不再新记 |
+  | `audit` | 谁在什么时候做了什么（提议、批准、拒绝、令牌增删）。第 3 步记发令牌和吊销，第 4 步加提议、接受、拒绝，第 5 步加人在审核页改单条（`item.edit`），编辑器加整页保存（`file.edit`）。和 AFFiNE 同步时记过的 `affine.*`（2026-11-24 到 11-28）留在已有的库里，不再新记 |
 
 - **行级安全**（2026-11-24 做了，迁移 `0005_row_security.sql`）：agent 经 MCP 查数据库的读（`context_read` 读现在这一版和旧版本，`context_changes` 查变更）都在一个只读、可重复读的事务里，开头用 `set_config(..., true)` 写上令牌能看的范围：`tcms.scopes` 是数组写法（比如 `{org,team:research,role:macro,project:q4}`），`tcms.all_projects` 是 `on` 或 `off`（令牌的项目是 `*` 时为 `on`）。只在这个事务里有效，连接放回池子以后不带到下一次。`items`、`item_versions`（按快照里那个版本当时的范围）、`changes` 上各有一条策略 `reach`，调函数 `visible_scope(scope)`：写了 `tcms.scopes` 就只放行这些范围（空数组什么都看不到），没写就不拦。没写的是服务自己的读写：建索引、取条目建检索索引、审核页、命令行，这些要看全部。
   - 是兜底：服务本身照样过滤。`context_changes` 的 SQL 里带范围条件；`context_read` 在 Rust 里再查一遍现在这一版和要的那个版本的范围，两个都要看得到（现在看不到的条目，旧版本当时看得到也不给）。`context_changes` 的 cursor 在写上范围之前取，是全部变更里最大的序号，和账号受不受行级安全管无关；变更带的标题是条目现在的标题，条目现在的范围看不到时不带。
@@ -220,7 +233,7 @@ Edited-by: 王审核（tok_01JDX4...）
   - 工具出错（参数不对、`role` 和令牌不一致等）回 `isError` 和一句话，协议层的错只用于令牌不认、工具名不认识。
 - 审核页（`crates/tcms-review`，第 5 步）：和 `/mcp` 在同一个 axum 服务里（`--stdio` 时没有）。
   - `/review` 是一个静态页面，`app.js`、`app.css` 编进二进制（`include_str!`），不用构建前端，不加载外部资源；`/` 跳到 `/review`。
-  - 页面调 `/api/*` 的 JSON 接口（`api.rs`）：`me`、`proposals`、`proposals/{id}`（含差异、相近的条目现在的正文、默认写进的文件）、`proposals/{id}/accept`、`proposals/{id}/reject`、`due`、`items`、`items/{id}`、`items/{id}/edit`、`items/{id}/promote`（晋升，做成一条提议）、`promotions`（系统找的晋升候选：`candidates` 是相近的，最多 50 组；`used` 是用得多的，最多 50 条，带 `uses`、`days`、`roles`；哪一条已经有晋升提议在等审核时带上提议 id；还带 `use_window_days`、`min_uses`、`min_use_days` 这几个门槛）、`remote`（和远端同步的情况，下面）、`files/{path}`（整个条目文件，给编辑器用：索引到的那个提交里的原文、文件开头的默认值、每条的 id、版本号、属性、正文和所在的行，见 `docs/editor.md` 第 4 节）。`items/{id}` 带上 `promote_to`（这一条能提到哪些范围），`proposals/{id}` 带上 `promotion`（换了范围的取代：从哪里到哪里）。每个请求带 `Authorization: Bearer <审核的人的令牌>`，每次都查库核对（吊销马上生效）。I.P. 控制台以后也可以调这些接口。
+  - 页面调 `/api/*` 的 JSON 接口（`api.rs`）：`me`、`proposals`、`proposals/{id}`（含差异、相近的条目现在的正文、默认写进的文件）、`proposals/{id}/accept`、`proposals/{id}/reject`、`due`、`items`、`items/{id}`、`items/{id}/edit`、`items/{id}/promote`（晋升，做成一条提议）、`promotions`（系统找的晋升候选：`candidates` 是相近的，最多 50 组；`used` 是用得多的，最多 50 条，带 `uses`、`days`、`roles`；哪一条已经有晋升提议在等审核时带上提议 id；还带 `use_window_days`、`min_uses`、`min_use_days` 这几个门槛）、`remote`（和远端同步的情况，下面）、`files/{path}`（整个条目文件，给编辑器用：索引到的那个提交里的原文、文件开头的默认值、每条的 id、版本号、属性、正文和所在的行，见 `docs/editor.md` 第 4 节；`POST` 是整页保存，见上面）。`items/{id}` 带上 `promote_to`（这一条能提到哪些范围），`proposals/{id}` 带上 `promotion`（换了范围的取代：从哪里到哪里）。每个请求带 `Authorization: Bearer <审核的人的令牌>`，每次都查库核对（吊销马上生效）。I.P. 控制台以后也可以调这些接口。
   - 令牌存在浏览器的 sessionStorage 里（关掉标签页就没了），每次请求放在请求头里，不用 cookie，所以没有跨站请求伪造的问题。页面只用 `textContent` 和建元素写内容，不拼 HTML。
   - 响应头：`Content-Security-Policy`（`default-src 'none'`，脚本、样式、请求只许同源，`frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。和 `/mcp` 一样只接受 `Host` 是本机或 `--allowed-host` 写了的请求。
   - 出错时回 `{"error": 一句话, "code": ..., "current": 现在的版本号（版本落后时）}`：没找到 404，不是待审核、版本落后、目标没了、仓库正忙（HEAD 变了或工作区不干净）409，参数不对 400。

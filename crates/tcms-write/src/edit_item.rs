@@ -81,36 +81,7 @@ pub async fn edit_item(
     let Some(mut text) = ItemText::from_parsed(old) else {
         return Err(WriteError::TargetGone(id.to_owned()));
     };
-    if let Some(t) = &change.title {
-        text.title = normalize_title(t);
-    }
-    if let Some(b) = &change.body {
-        text.body = normalize_body(b);
-    }
-    if let Some(tags) = &change.tags {
-        let mut seen = std::collections::HashSet::new();
-        text.tags = tags
-            .iter()
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty() && seen.insert(t.clone()))
-            .collect();
-        if text.tags.iter().any(|t| t.contains([',', '\n', '"'])) {
-            return Err(WriteError::Invalid(
-                "标签里不能有逗号、换行、引号".to_owned(),
-            ));
-        }
-    }
-    if let Some(d) = &change.review_by {
-        let d = d.trim();
-        text.review_by = match d {
-            "" => None,
-            d if valid_date(d) => Some(d.to_owned()),
-            d => return Err(WriteError::Invalid(format!("复核日期不是 YYYY-MM-DD：{d}"))),
-        };
-    }
-    if text.title.is_empty() {
-        return Err(WriteError::Invalid("标题不能是空的".to_owned()));
-    }
+    apply_change(&mut text, change)?;
     if text.matches(old) {
         return Err(WriteError::Invalid("没有改动".to_owned()));
     }
@@ -149,4 +120,39 @@ pub async fn edit_item(
         path: row.path,
         remote: report,
     })
+}
+
+/// 把 `change` 里给了的字段写进 `text`（整理标题、正文、标签，检查复核日期）。标题不能空着。
+pub(crate) fn apply_change(text: &mut ItemText, change: &ItemEdit) -> Result<(), WriteError> {
+    if let Some(t) = &change.title {
+        text.title = normalize_title(t);
+    }
+    if let Some(b) = &change.body {
+        text.body = normalize_body(b);
+    }
+    if let Some(tags) = &change.tags {
+        let mut seen = std::collections::HashSet::new();
+        text.tags = tags
+            .iter()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+            .collect();
+        if text.tags.iter().any(|t| t.contains([',', '\n', '"'])) {
+            return Err(WriteError::Invalid(
+                "标签里不能有逗号、换行、引号".to_owned(),
+            ));
+        }
+    }
+    if let Some(d) = &change.review_by {
+        let d = d.trim();
+        text.review_by = match d {
+            "" => None,
+            d if valid_date(d) => Some(d.to_owned()),
+            d => return Err(WriteError::Invalid(format!("复核日期不是 YYYY-MM-DD：{d}"))),
+        };
+    }
+    if text.title.is_empty() {
+        return Err(WriteError::Invalid("标题不能是空的".to_owned()));
+    }
+    Ok(())
 }

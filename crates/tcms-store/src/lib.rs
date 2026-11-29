@@ -540,7 +540,8 @@ impl IndexTx {
         Ok(())
     }
 
-    /// 记下索引到的提交，有变更时发通知，提交事务。
+    /// 记下索引到的提交，发通知，提交事务。没有变更（只挪了位置、只改了条目以外的内容）也发，
+    /// 通知里的 `seq` 是空的：服务要跟着新的提交读文件（`GET /api/files`）。
     pub async fn finish(mut self, commit: &str) -> Result<()> {
         sqlx::query(
             "INSERT INTO index_state (singleton, commit_id) VALUES (true, $1)
@@ -549,16 +550,14 @@ impl IndexTx {
         .bind(commit)
         .execute(&mut *self.tx)
         .await?;
-        if let Some(seq) = self.max_seq {
-            let payload =
-                serde_json::json!({ "schema": self.schema, "seq": seq, "commit": commit })
-                    .to_string();
-            sqlx::query("SELECT pg_notify($1, $2)")
-                .bind(NOTIFY_CHANNEL)
-                .bind(payload)
-                .execute(&mut *self.tx)
-                .await?;
-        }
+        let payload =
+            serde_json::json!({ "schema": self.schema, "seq": self.max_seq, "commit": commit })
+                .to_string();
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(NOTIFY_CHANNEL)
+            .bind(payload)
+            .execute(&mut *self.tx)
+            .await?;
         self.tx.commit().await?;
         Ok(())
     }

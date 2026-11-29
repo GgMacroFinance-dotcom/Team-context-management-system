@@ -14,9 +14,9 @@ use tcms_git::{Author, ContextRepo};
 use tcms_search::{SearchOptions, Visibility};
 use tcms_store::{Identity, ItemRow, ProposalRow, Reviewer};
 use tcms_write::{
-    AcceptOptions, Conflict, ItemEdit, MIN_USE_DAYS, MIN_USES, ProposeError, USE_WINDOW_DAYS,
-    default_path, promotion_candidates, promotion_targets, proposal_diff, read_teams,
-    used_candidates,
+    AcceptOptions, Conflict, ItemEdit, MIN_USE_DAYS, MIN_USES, PageItem, PageSave, ProposeError,
+    USE_WINDOW_DAYS, default_path, promotion_candidates, promotion_targets, proposal_diff,
+    read_teams, used_candidates,
 };
 
 use crate::AppState;
@@ -33,6 +33,8 @@ pub(crate) struct ApiError {
     code: &'static str,
     message: String,
     current: Option<i32>,
+    /// 停在哪一条上（`stale`、`target_gone`；整页保存时网页靠它标出是哪一条）。
+    item: Option<String>,
 }
 
 impl ApiError {
@@ -42,6 +44,7 @@ impl ApiError {
             code,
             message: message.into(),
             current: None,
+            item: None,
         }
     }
 
@@ -57,6 +60,11 @@ impl ApiError {
         self.current = Some(current);
         self
     }
+
+    pub(crate) fn with_item(mut self, item: impl Into<String>) -> Self {
+        self.item = Some(item.into());
+        self
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -64,6 +72,9 @@ impl IntoResponse for ApiError {
         let mut body = json!({"error": self.message, "code": self.code});
         if let Some(c) = self.current {
             body["current"] = json!(c);
+        }
+        if let Some(i) = self.item {
+            body["item"] = json!(i);
         }
         (self.status, Json(body)).into_response()
     }
@@ -624,17 +635,7 @@ pub(crate) async fn edit(
 /// 属性和版本号。版本号和 `/api/items` 的一样，以后保存时拿它检查别人有没有先改。
 /// 还没分配 id 的条目 `id`、`revision` 是空的。
 pub(crate) async fn file(State(state): State<AppState>, Path(path): Path<String>) -> ApiResult {
-    if tcms_core::scope_of_path(&path).is_none()
-        || path
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p == "..")
-    {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid",
-            format!("不是条目文件的路径：{path}（第一层目录是范围，扩展名是 .md）"),
-        ));
-    }
+    check_file_path(&path)?;
     let index = state.live.current();
     let corpus = index.corpus();
     let Some(commit) = corpus.commit.clone() else {
@@ -671,6 +672,111 @@ pub(crate) async fn file(State(state): State<AppState>, Path(path): Path<String>
         "items": items,
         "warnings": parsed.warnings,
     })))
+}
+
+/// 整页保存时文件里的一条。有 `id` 的是原有的（要带 `base_revision`），没有的是新加的。
+/// 改的字段和 `/api/items/{id}/edit` 一样，不给的不动；`kind` 只用于新加的。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PageItemBody {
+    id: Option<String>,
+    base_revision: Option<i32>,
+    kind: Option<String>,
+    title: Option<String>,
+    body: Option<String>,
+    tags: Option<Vec<String>>,
+    review_by: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchiveBody {
+    id: String,
+    base_revision: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SaveFileBody {
+    /// 保存后文件里的条目，按先后排。文件里现在的每一条都要在这里或 `archive` 里。
+    items: Vec<PageItemBody>,
+    #[serde(default)]
+    archive: Vec<ArchiveBody>,
+}
+
+/// 整页保存（`docs/editor.md` E2）：加条目、归档、排顺序、改几条，写成一个提交，提交者是审核的人。
+pub(crate) async fn save_file(
+    State(state): State<AppState>,
+    Extension(who): Extension<Reviewer>,
+    Path(path): Path<String>,
+    payload: Result<Json<SaveFileBody>, JsonRejection>,
+) -> ApiResult {
+    check_file_path(&path)?;
+    let b = body(payload)?;
+    let invalid = |m: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid", m);
+    let mut items = Vec::with_capacity(b.items.len());
+    for (n, it) in b.items.into_iter().enumerate() {
+        let change = ItemEdit {
+            title: it.title,
+            body: it.body,
+            tags: it.tags,
+            review_by: it.review_by,
+        };
+        items.push(match (it.id, it.base_revision) {
+            (Some(id), Some(base_revision)) => {
+                if it.kind.is_some() {
+                    return Err(invalid(format!(
+                        "第 {} 条：原有条目的类型不在这里改",
+                        n + 1
+                    )));
+                }
+                PageItem::Existing {
+                    id,
+                    base_revision,
+                    change,
+                }
+            }
+            (None, None) => PageItem::New {
+                kind: it.kind,
+                text: change,
+            },
+            _ => {
+                return Err(invalid(format!(
+                    "第 {} 条：原有条目要同时给 id 和 base_revision，新加的两个都不给",
+                    n + 1
+                )));
+            }
+        });
+    }
+    let save = PageSave {
+        items,
+        archive: b
+            .archive
+            .into_iter()
+            .map(|a| (a.id, a.base_revision))
+            .collect(),
+    };
+    let author = author_for(&state, &who);
+    state
+        .writer
+        .save_file(path, save, who.actor(), author)
+        .await
+        .map(Json)
+}
+
+fn check_file_path(path: &str) -> Result<(), ApiError> {
+    if tcms_core::scope_of_path(path).is_none()
+        || path
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            format!("不是条目文件的路径：{path}（第一层目录是范围，扩展名是 .md）"),
+        ));
+    }
+    Ok(())
 }
 
 /// 读索引到的那个提交里的一个文件。没有这个文件时是 `None`。

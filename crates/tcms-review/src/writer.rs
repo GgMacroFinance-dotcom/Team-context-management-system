@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tcms_git::{Author, ContextRepo, Remote, RemoteError};
 use tcms_store::Store;
-use tcms_write::{AcceptOptions, Committer, ItemEdit, RemoteReport, WriteError};
+use tcms_write::{AcceptOptions, Committer, ItemEdit, PageSave, RemoteReport, WriteError};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::Error;
@@ -31,6 +31,12 @@ enum Job {
         id: String,
         base_revision: i32,
         change: ItemEdit,
+        actor: String,
+        author: Author,
+    },
+    SaveFile {
+        path: String,
+        save: PageSave,
         actor: String,
         author: Author,
     },
@@ -65,7 +71,7 @@ pub struct RemoteStatus {
 pub struct Contact {
     /// 什么时候（Unix 毫秒）。
     pub at_ms: u64,
-    /// `sync`（定时同步）、`push`（收到远端推送后同步）、`accept`（批准）、`edit`（改单条）。
+    /// `sync`（定时同步）、`push`（收到远端推送后同步）、`accept`（批准）、`edit`（改单条）、`file`（整页保存）。
     pub what: &'static str,
     pub report: RemoteReport,
 }
@@ -231,6 +237,22 @@ impl Writer {
         .await
     }
 
+    pub(crate) async fn save_file(
+        &self,
+        path: String,
+        save: PageSave,
+        actor: String,
+        author: Author,
+    ) -> Result<Value, ApiError> {
+        self.send(Job::SaveFile {
+            path,
+            save,
+            actor,
+            author,
+        })
+        .await
+    }
+
     /// 和远端同步一次（拉、索引、推），排在批准、改单条的同一个队里。没配远端时什么都不做。
     /// 合并提交的作者是 `author`。
     pub async fn sync(&self, author: Author) -> Result<RemoteReport, String> {
@@ -336,6 +358,39 @@ async fn run(
                 "remote": done.remote,
             }))
         }
+        Job::SaveFile {
+            path,
+            save,
+            actor,
+            author,
+        } => {
+            let by = Committer {
+                actor,
+                author,
+                remote,
+            };
+            let done = tcms_write::save_file(&repo, store, &path, &save, &by)
+                .await
+                .map_err(noted("file"))?;
+            if let Some(r) = &done.remote {
+                lock(status).record("file", r);
+            }
+            let items: Vec<Value> = done
+                .items
+                .iter()
+                .map(|(id, revision)| json!({"id": id, "revision": revision}))
+                .collect();
+            Ok(json!({
+                "path": done.path,
+                "commit": done.commit,
+                "items": items,
+                "added": done.added,
+                "edited": done.edited,
+                "archived": done.archived,
+                "moved": done.moved,
+                "remote": done.remote,
+            }))
+        }
         Job::Sync { author, what } => {
             let Some(remote) = remote else {
                 return Ok(json!(RemoteReport::default()));
@@ -414,10 +469,13 @@ pub(crate) fn write_error(e: WriteError) -> ApiError {
     match e {
         WriteError::NotFound(_) => ApiError::new(S::NOT_FOUND, "not_found", msg),
         WriteError::NotOpen { .. } => ApiError::new(S::CONFLICT, "not_open", msg),
-        WriteError::Stale { current, .. } => {
-            ApiError::new(S::CONFLICT, "stale", msg).with_current(current)
+        WriteError::Stale { current, item, .. } => ApiError::new(S::CONFLICT, "stale", msg)
+            .with_current(current)
+            .with_item(item),
+        WriteError::TargetGone(item) => {
+            ApiError::new(S::CONFLICT, "target_gone", msg).with_item(item)
         }
-        WriteError::TargetGone(_) => ApiError::new(S::CONFLICT, "target_gone", msg),
+        WriteError::FileChanged { .. } => ApiError::new(S::CONFLICT, "file_changed", msg),
         WriteError::Invalid(_) | WriteError::Edit(_) => {
             ApiError::new(S::BAD_REQUEST, "invalid", msg)
         }

@@ -292,6 +292,17 @@ impl Store {
     }
 
     /// 当前最大的变更序号，没有变更时是 0。
+    /// 最新的变更序号和索引到的提交，一次查出来。服务看这两样有没有变来决定要不要重建检索索引：
+    /// 只挪了位置、只改了条目以外的内容的提交，没有新的变更序号，提交却变了（整页保存时文件要跟着这个提交读）。
+    pub async fn latest_mark(&self) -> Result<(i64, Option<String>)> {
+        let row = sqlx::query(
+            "SELECT (SELECT coalesce(max(seq), 0)::int8 FROM changes), (SELECT commit_id FROM index_state)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok((row.get(0), row.get(1)))
+    }
+
     pub async fn latest_cursor(&self) -> Result<i64> {
         Ok(
             sqlx::query("SELECT coalesce(max(seq), 0)::int8 FROM changes")

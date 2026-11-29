@@ -1,6 +1,6 @@
 // 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条、用 Markdown 快捷输入加块、
 // 勾待办、撤销、保存成提交；别人先改了时停下、两边都列出来；粘贴网页、代码编辑器里的 Markdown、纯文本，复制出来是 Markdown；
-// 斜杠菜单、编辑时改标题和标签、草稿（点到别处再回来接着改）。
+// 斜杠菜单、编辑时改标题和标签、草稿（点到别处再回来接着改）；整页：上移下移、加一条、归档，别人先改了时整页停下。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/editor-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -219,6 +219,69 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   check(await saved('已保存「周报前要做的」：第 3 版'), '草稿保存成第 3 版');
   check(fileText().includes('写到一半'), '文件里有草稿里的字');
   check(await page.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('tcms-draft:')).length) === 0, '保存以后草稿删掉了');
+
+  // 整页：上移下移、加一条、归档，每次一个提交（POST /api/files）。
+  const TABLE = 'ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG';
+  const order = () => page.$$eval('section[data-item]', (els) => els.map((e) => e.dataset.item));
+  const fileOrder = () => [...fileText().matchAll(/<!-- ctx id=(ctx_[0-9A-Z]+)/g)].map((m) => m[1]);
+  check(JSON.stringify(await order()) === JSON.stringify([RULE, STEPS, TABLE]), '开始时的顺序');
+  check(await section(RULE).getByRole('button', { name: '上移' }).isDisabled(), '第一条不能上移');
+  let n = Number(git('rev-list', '--count', 'HEAD').trim());
+  await section(RULE).getByRole('button', { name: '下移' }).click();
+  check(await saved('已把「同比和环比怎么算」下移'), '下移保存了');
+  check(JSON.stringify(await order()) === JSON.stringify([STEPS, RULE, TABLE]), '页面上换了顺序');
+  check(JSON.stringify(fileOrder()) === JSON.stringify([STEPS, RULE, TABLE]), '文件里换了顺序');
+  check(Number(git('rev-list', '--count', 'HEAD').trim()) === n + 1, '一次一个提交');
+  check((await section(RULE).locator('.meta').textContent()).includes('第 5 版'), '只挪位置，版本号不变');
+  check(await section(TABLE).getByRole('button', { name: '下移' }).isDisabled(), '最后一条不能下移');
+  await section(TABLE).getByRole('button', { name: '上移' }).click();
+  check(await saved('已把「常用指标」上移'), '有表格的那条也能挪');
+  check(JSON.stringify(fileOrder()) === JSON.stringify([STEPS, TABLE, RULE]), '文件里又换了顺序');
+
+  await section(STEPS).getByRole('button', { name: '在下面加一条' }).click();
+  await page.waitForSelector('.new-item .tcms-body.editing');
+  check(await section(RULE).getByRole('button', { name: '改这一条' }).isDisabled(), '加着一条时别的不能改');
+  await page.locator('.new-item .prop-title').fill('整页加的一条');
+  await page.locator('.new-item .prop-tags').fill('新加');
+  await page.locator('.new-item .tcms-body.editing').click();
+  await page.keyboard.type('新加的正文，');
+  await page.keyboard.type('**粗体**');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('- [ ] 新加的待办');
+  await shot('05-new-item');
+  await page.locator('.new-item').getByRole('button', { name: '保存' }).click();
+  check(await saved('已加上「整页加的一条」'), '加一条保存了');
+  const added = (await order())[1];
+  check(added.startsWith('ctx_') && ![RULE, STEPS, TABLE].includes(added), '新的一条拿到了 id，排在第二');
+  check(JSON.stringify(fileOrder()) === JSON.stringify([STEPS, added, TABLE, RULE]), '文件里加在 STEPS 后面');
+  const addedText = fileText();
+  check(addedText.includes(`## 整页加的一条\n<!-- ctx id=${added} kind=fact tags=新加 -->\n\n新加的正文，**粗体**\n\n- [ ] 新加的待办\n`), '文件里新的一条是规范写法');
+
+  await section(added).getByRole('button', { name: '归档' }).click();
+  check((await section(added).getByRole('button', { name: '再点一次确认归档' }).count()) === 1, '归档要点两次');
+  n = Number(git('rev-list', '--count', 'HEAD').trim());
+  await section(added).getByRole('button', { name: '再点一次确认归档' }).click();
+  check(await saved('已归档「整页加的一条」'), '归档保存了');
+  check(!fileText().includes('整页加的一条') && (await order()).length === 3, '文件里和页面上都没有了');
+  check(Number(git('rev-list', '--count', 'HEAD').trim()) === n + 1, '归档也是一个提交');
+
+  // 别人先改了：整页停下，一个字都不改。
+  const other2 = await fetch(`${base}/api/items/${RULE}/edit`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${reviewer}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ base_revision: 5, body: '别人又改了一次。' }),
+  });
+  check(other2.ok, '另一个人改了最后一条');
+  const head2 = git('rev-parse', 'HEAD');
+  await section(RULE).getByRole('button', { name: '上移' }).click();
+  await page.waitForSelector(`section[data-item="${RULE}"] .note.err`);
+  check((await section(RULE).locator('.note.err').textContent()).includes('别人先改了「同比和环比怎么算」'), '整页停下，说是哪一条');
+  check(git('rev-parse', 'HEAD') === head2, '没有提交');
+  for (let i = errors.length - 1; i >= 0; i--) if (errors[i].includes('409')) errors.splice(i, 1);
+  await shot('06-page-stale');
+  await section(RULE).getByRole('button', { name: '重新打开' }).click();
+  await page.waitForFunction((id) => document.querySelector(`section[data-item="${id}"]`)?.textContent.includes('第 6 版'), RULE);
+  check(true, '重新打开是现在的版本');
 
   check(errors.length === 0, `控制台没有报错${errors.length ? '：' + errors.join('；') : ''}`);
   await browser.close();

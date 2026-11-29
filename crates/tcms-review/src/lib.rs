@@ -82,7 +82,7 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         .route("/api/items/{id}", get(api::item))
         .route("/api/items/{id}/edit", post(api::edit))
         .route("/api/items/{id}/promote", post(api::promote))
-        .route("/api/files/{*path}", get(api::file))
+        .route("/api/files/{*path}", get(api::file).post(api::save_file))
         .route("/api/promotions", get(api::promotions))
         .route("/api/remote", get(api::remote))
         .route_layer(middleware::from_fn_with_state(

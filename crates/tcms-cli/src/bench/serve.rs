@@ -9,7 +9,8 @@
 //! - 子进程处理过请求以后的物理内存，换过 1 次和 5 次索引以后的（看重建会不会让内存越涨越多），
 //!   以及换过以后不发请求、空闲下来的物理内存（放掉的内存还给系统以后）；
 //! - `context_propose` 经过 stdio 的一次往返（检查、找相近的条目、写进 PostgreSQL；量完马上拒掉，免得撞上每个令牌 20 条的上限）；
-//! - 批准一条（排队、把索引带到 HEAD、改文件、提交、增量索引）。
+//! - 批准一条（排队、把索引带到 HEAD、改文件、提交、增量索引）；
+//! - 整页保存一次（编辑器用，和批准一样排队、提交、增量索引；倒过来排、改一条正文）。不设门槛，和批准一条比。
 
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -22,10 +23,10 @@ use serde_json::{Value, json};
 use tcms_core::ItemId;
 use tcms_git::{Author, ContextRepo, FileEdit};
 use tcms_store::{ALL_PROJECTS, NewToken, Store};
-use tcms_write::AcceptOptions;
+use tcms_write::{AcceptOptions, Committer, ItemEdit, PageItem, PageSave};
 use tokio::io::AsyncReadExt;
 
-use super::data::{Gen, make_repo};
+use super::data::{Gen, file_path, make_repo};
 use super::{Percentiles, ms, percentiles, rss_kb, temp_schema};
 
 /// `context_get` 经过 stdio 一次往返的 p95 门槛（1 万条、8 千 token）。编包本身的门槛是 20 毫秒。
@@ -95,6 +96,11 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     row("context_propose 往返", &m.propose, PROPOSE_P95_LIMIT);
     row("批准一条          ", &m.accept, ACCEPT_P95_LIMIT);
     println!(
+        "  整页保存一次      中位数 {:>6.2} 毫秒   p95 {:>6.2} 毫秒   不设门槛",
+        ms(m.save_file.p50),
+        ms(m.save_file.p95)
+    );
+    println!(
         "  加一个文件到服务里搜得到            {:>8.1} 毫秒（其中 tcms reindex {:.1} 毫秒）   门槛 {:.0} 毫秒",
         ms(m.swap),
         ms(m.reindex),
@@ -159,6 +165,7 @@ struct Measured {
     identify: Percentiles,
     propose: Percentiles,
     accept: Percentiles,
+    save_file: Percentiles,
     reindex: Duration,
     swap: Duration,
     rss_served: Option<u64>,
@@ -433,6 +440,46 @@ async fn measure(
         ensure!(!a.already_applied, "批准的结果不对");
     }
 
+    // 整页保存：第一个文件倒过来排，第一条的正文改一下。
+    let path = file_path(0);
+    let by = Committer {
+        actor: "bench".to_owned(),
+        ..Default::default()
+    };
+    let mut save_file = Vec::with_capacity(ACCEPTS);
+    for round in 0..ACCEPTS {
+        let head = repo.head()?.context("仓库是空的")?;
+        let blob = *repo.files(head)?.get(&path).context("没有第一个文件")?;
+        let text = String::from_utf8(repo.read_blob(blob)?)?;
+        let mut rows: Vec<(String, i32)> = Vec::new();
+        for it in tcms_core::parse_file(&path, &text).items {
+            let id = it.id.context("基准数据的条目没有 id")?.to_string();
+            let row = store.get_item(&id).await?.context("条目不在索引里")?;
+            rows.push((id, row.revision));
+        }
+        ensure!(!rows.is_empty(), "{path} 里没有条目");
+        rows.reverse();
+        let items = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (id, rev))| PageItem::Existing {
+                id: id.clone(),
+                base_revision: *rev,
+                change: ItemEdit {
+                    body: (i == 0).then(|| format!("整页保存第 {round} 次。")),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let save = PageSave {
+            items,
+            archive: Vec::new(),
+        };
+        let t = Instant::now();
+        tcms_write::save_file(repo, store, &path, &save, &by).await?;
+        save_file.push(t.elapsed());
+    }
+
     client.cancel().await.context("断开 MCP")?;
     if tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
@@ -450,6 +497,7 @@ async fn measure(
         identify: percentiles(identify),
         propose: percentiles(propose),
         accept: percentiles(accept),
+        save_file: percentiles(save_file),
         reindex,
         swap: swaps[0],
         rss_served,

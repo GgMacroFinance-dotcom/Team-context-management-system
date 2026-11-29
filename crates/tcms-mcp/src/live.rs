@@ -100,11 +100,12 @@ impl Live {
         self.index.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 库里的变更序号和手上这份不一样时重建。返回重建花的时间，没重建时是 `None`。
+    /// 库里的变更序号或者索引到的提交和手上这份不一样时重建。返回重建花的时间，没重建时是 `None`。
     pub async fn refresh(&self) -> Result<Option<Duration>, Error> {
         let _one = self.rebuilding.lock().await;
-        let latest = self.store.latest_cursor().await?;
-        if latest == self.current().corpus().cursor {
+        let (cursor, commit) = self.store.latest_mark().await?;
+        let current = self.current();
+        if cursor == current.corpus().cursor && commit == current.corpus().commit {
             return Ok(None);
         }
         let started = Instant::now();
