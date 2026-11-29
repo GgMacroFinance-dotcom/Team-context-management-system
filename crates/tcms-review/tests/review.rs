@@ -1796,3 +1796,46 @@ async fn upload_and_fetch_assets() {
         "{csp}"
     );
 }
+
+#[tokio::test]
+async fn item_mentions() {
+    let Some(f) = fixture().await else { return };
+    // 宏观那条的正文里提到规则那条（编辑器里打 @ 插进来的就是这样的链接），还提到一个不存在的。
+    let ghost = "ctx_01JDX4M6Q8ZZZZZZZZZZZZZZZZ";
+    let body = format!(
+        "CPI 用国家统计局的数，见[数字要有来源](ctx://item/{RULE})。\n\n还有[没了的](ctx://item/{ghost})。"
+    );
+    let r = post(
+        &f,
+        &format!("/api/items/{MACRO}/edit"),
+        json!({"base_revision": 1, "body": body}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    assert!(f.live.refresh().await.unwrap().is_some());
+
+    // 提到了谁：按先后，有标题；不生效的标题为空。
+    let d = get(&f, &format!("/api/items/{MACRO}")).await;
+    assert_eq!(d["mentions"][0]["id"], RULE);
+    assert_eq!(d["mentions"][0]["title"], "数字要有来源");
+    assert_eq!(d["mentions"][0]["kind"], "rule");
+    assert_eq!(d["mentions"][1]["id"], ghost);
+    assert!(d["mentions"][1]["title"].is_null());
+    assert_eq!(d["mentioned_by"], json!([]));
+
+    // 被谁提到。
+    let d = get(&f, &format!("/api/items/{RULE}")).await;
+    assert_eq!(d["mentions"], json!([]));
+    assert_eq!(
+        d["mentioned_by"],
+        json!([{"id": MACRO, "title": "宏观数据从哪里取", "kind": "fact"}])
+    );
+    // 别的条目没被提到。
+    let d = get(&f, &format!("/api/items/{OLD}")).await;
+    assert_eq!(d["mentioned_by"], json!([]));
+}

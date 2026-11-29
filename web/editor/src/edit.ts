@@ -7,6 +7,7 @@ import { EditorView } from "prosemirror-view";
 
 import { type Assets, assetsPlugin } from "./assets.ts";
 import { editPlugins } from "./commands.ts";
+import { type Mentions, mentionPlugin } from "./mention.ts";
 import { slashPlugin } from "./slash.ts";
 import { tablePlugins } from "./table.ts";
 import { UnsupportedError, normalize, toDoc, toMarkdown } from "./markdown.ts";
@@ -71,6 +72,8 @@ export interface EditOptions {
   original?: string;
   /** 显示图片、上传图片和附件用的（审核页给）。不给时图片只写出地址，也不能插图片、附件。 */
   assets?: Assets;
+  /** 打 `@` 搜条目、点提到的链接打开那一条（审核页给）。不给时不弹候选。 */
+  mentions?: Mentions;
 }
 
 /** 在 `el` 里打开一条正文来改。 */
@@ -91,7 +94,7 @@ export function editBody(el: HTMLElement, markdown: string, options: EditOptions
     original = "\u0000";
   }
   const view: EditorView = new EditorView(el, {
-    state: EditorState.create({ doc, plugins: [assetsPlugin(options.assets ?? null), slashPlugin(), ...tablePlugins(), ...editPlugins(), taskClick, clipboard] }),
+    state: EditorState.create({ doc, plugins: [assetsPlugin(options.assets ?? null), mentionPlugin(options.mentions ?? null), slashPlugin(), ...tablePlugins(), ...editPlugins(), taskClick, clipboard] }),
     attributes: { class: "tcms-body editing", spellcheck: "false" },
     dispatchTransaction(tr) {
       view.updateState(view.state.apply(tr));

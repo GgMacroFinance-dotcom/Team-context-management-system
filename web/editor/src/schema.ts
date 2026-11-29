@@ -174,7 +174,13 @@ export const schema = new Schema({
           }),
         },
       ],
-      toDOM: (mark) => ["a", { href: mark.attrs.href, title: mark.attrs.title }],
+      // 提到别的条目（`ctx://item/<id>`，见 mention.ts）多一个 class，样子和普通链接不一样。
+      toDOM: (mark) => [
+        "a",
+        String(mark.attrs.href).startsWith("ctx://item/")
+          ? { href: mark.attrs.href, title: mark.attrs.title, class: "mention" }
+          : { href: mark.attrs.href, title: mark.attrs.title },
+      ],
     },
     code: {
       parseDOM: [{ tag: "code" }],
