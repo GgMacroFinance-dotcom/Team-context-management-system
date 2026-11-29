@@ -2,9 +2,32 @@
 //
 // 正文里不能有一级、二级标题（二级标题会切出新条目），所以标题只有三到六级。
 // 待办是列表项上的 `checked`：null 是普通列表项，true、false 是勾了、没勾的待办。
-// 表格、图片到 E3 才做；正文里有这些写法时，编辑器把这一条当只读（见 markdown.ts 的 unsupported）。
+// 表格（E3）：GFM 的表格，第一行是表头，每一格是一段行内的字（不能有块），每一列可以靠左、居中、靠右。
+// 对齐写在格子的 `align` 上（表头那一格的为准），显示用 `data-align` 属性加 CSS：审核页的 CSP 不许 `style` 属性。
+// 图片到 E3 的后一个 PR 才做；正文里有图片、HTML 时，编辑器把这一条当只读（见 markdown.ts 的 unsupported）。
 
 import { Schema } from "prosemirror-model";
+import { tableNodes } from "prosemirror-tables";
+
+/** 列的对齐：null 是没写（`---`）。 */
+export type Align = "left" | "center" | "right" | null;
+
+const table = tableNodes({
+  tableGroup: "block",
+  cellContent: "paragraph",
+  cellAttributes: {
+    align: {
+      default: null,
+      getFromDOM: (dom) => {
+        const a = dom.getAttribute("data-align") ?? dom.style.textAlign;
+        return a === "left" || a === "center" || a === "right" ? a : null;
+      },
+      setDOMAttr: (value, attrs) => {
+        if (value) attrs["data-align"] = value;
+      },
+    },
+  },
+});
 
 export const MIN_HEADING = 3;
 export const MAX_HEADING = 6;
@@ -89,6 +112,11 @@ export const schema = new Schema({
           ? ["li", 0]
           : ["li", { "data-checked": String(node.attrs.checked) }, 0],
     },
+
+    table: table.table,
+    table_row: table.table_row,
+    table_header: table.table_header,
+    table_cell: table.table_cell,
 
     text: { group: "inline" },
 

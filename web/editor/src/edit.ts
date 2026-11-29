@@ -7,6 +7,7 @@ import { EditorView } from "prosemirror-view";
 
 import { editPlugins } from "./commands.ts";
 import { slashPlugin } from "./slash.ts";
+import { tablePlugins } from "./table.ts";
 import { UnsupportedError, normalize, toDoc, toMarkdown } from "./markdown.ts";
 import { cleanHTML, clipboardParser, markdownSlice, preferMarkdown, sliceToMarkdown } from "./paste.ts";
 import { schema } from "./schema.ts";
@@ -23,7 +24,7 @@ export interface Editing {
 
 export interface CannotEdit {
   ok: false;
-  /** 正文里第一版表示不了的写法（表格、图片、HTML）。 */
+  /** 正文里还表示不了的写法（图片、HTML）。 */
   unsupported: string[];
 }
 
@@ -87,7 +88,7 @@ export function editBody(el: HTMLElement, markdown: string, options: EditOptions
     original = "\u0000";
   }
   const view: EditorView = new EditorView(el, {
-    state: EditorState.create({ doc, plugins: [slashPlugin(), ...editPlugins(), taskClick, clipboard] }),
+    state: EditorState.create({ doc, plugins: [slashPlugin(), ...tablePlugins(), ...editPlugins(), taskClick, clipboard] }),
     attributes: { class: "tcms-body editing", spellcheck: "false" },
     dispatchTransaction(tr) {
       view.updateState(view.state.apply(tr));

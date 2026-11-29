@@ -11,6 +11,7 @@ import type { EditorView } from "prosemirror-view";
 import { wrapInList } from "prosemirror-schema-list";
 
 import { listItemAt } from "./commands.ts";
+import { insertTable } from "./table.ts";
 import { schema } from "./schema.ts";
 
 const { nodes } = schema;
@@ -68,6 +69,7 @@ export const SLASH_ITEMS: SlashItem[] = [
   { id: "quote", label: "引用", keys: ["quote", ">", "yy"], command: wrapIn(nodes.blockquote) },
   { id: "code", label: "代码块", keys: ["code", "```", "dmk", "dm"], command: setBlockType(nodes.code_block) },
   { id: "hr", label: "分隔线", keys: ["hr", "---", "divider", "fgx"], command: insertRule },
+  { id: "table", label: "表格", keys: ["table", "bg", "|"], command: insertTable },
 ];
 
 /** 按打的字筛选。空的时候全列出来。 */

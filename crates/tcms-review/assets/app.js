@@ -865,7 +865,7 @@
       const cancel = h("button", { type: "button", class: "secondary", onclick: () => { clearTimeout(timer); drafts.drop(it.id); readOnly(); } }, "放弃");
       actions.replaceChildren(save, cancel, state);
       status.replaceChildren(h("p", { class: "muted small" },
-        "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**），行首打 / 挑块的种类。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。改的时候草稿存在这个浏览器里；保存会做成上下文仓库里的一个提交，提交者是你。"));
+        "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**），行首打 / 挑块的种类（/bg 是表格，表格里 Tab 跳格、回车到下一行）。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。改的时候草稿存在这个浏览器里；保存会做成上下文仓库里的一个提交，提交者是你。"));
       if (draft) changed();
       // 别的条目先不能点“改这一条”，也不能排顺序、加、归档。
       lockOthers(actions);
