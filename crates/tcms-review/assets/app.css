@@ -242,3 +242,13 @@ li.ProseMirror-selectednode { outline: none; }
 .blocks .tcms-body a.mention::before { content: "@"; color: var(--muted); }
 .slash-note { padding: 6px 10px; color: var(--muted); font-size: 13px; }
 .slash-meta { margin-left: 8px; color: var(--muted); font-size: 12px; }
+
+/* 页上的提议（编辑器 E4）：在要改的那一条下面，删掉的标红划线、加上的标绿。 */
+.proposal { border-top: 1px dashed var(--line); margin-top: 14px; padding-top: 10px; }
+.proposal h3 { margin: 0 0 4px; font-size: 15px; }
+.proposal-new .proposal { border-top: 0; margin-top: 0; padding-top: 0; }
+.prop-changes { margin: 8px 0; font-size: 14px; }
+.tcms-diff .diff-removed, .prop-change .diff-removed { background: var(--del-bg); color: var(--del-text); text-decoration: line-through; }
+.tcms-diff .diff-added, .prop-change .diff-added { background: var(--add-bg); color: var(--add-text); text-decoration: none; }
+.tcms-diff [data-diff] { border-left: 3px solid currentColor; padding-left: 8px; border-radius: 2px; }
+.tcms-diff [data-diff="removed"] { text-decoration: line-through; }

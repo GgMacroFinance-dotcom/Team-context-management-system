@@ -1839,3 +1839,131 @@ async fn item_mentions() {
     let d = get(&f, &format!("/api/items/{OLD}")).await;
     assert_eq!(d["mentioned_by"], json!([]));
 }
+
+#[tokio::test]
+async fn proposals_on_file_page() {
+    let Some(f) = fixture().await else { return };
+    // 新建的事实默认写进 role-macro/事实.md：先有这个文件。
+    f.repo
+        .commit(
+            &[put(
+                "role-macro/事实.md",
+                "## 已有的事实\n<!-- ctx id=ctx_01JDX4M6Q8FFFFFFFFFFFFFFFF kind=fact -->\n有一条。\n",
+            )],
+            "加一个文件",
+            &Author::default(),
+        )
+        .unwrap();
+    tcms_index::reindex(&f.repo, &f.store, false).await.unwrap();
+    f.live.refresh().await.unwrap();
+
+    let update = agent_proposes(&f, json!({"action": "update", "item_id": MACRO, "draft": {"body": "CPI、PPI 都用国家统计局的数。"}, "reason": "PPI 也是"})).await;
+    let archive = agent_proposes(
+        &f,
+        json!({"action": "archive", "item_id": OLD, "reason": "过时了"}),
+    )
+    .await;
+    let create = agent_proposes(&f, json!({"action": "create", "draft": {"title": "PMI 用制造业的", "body": "PMI 默认指制造业 PMI。", "kind": "fact", "tags": ["口径"]}, "reason": "周报写错过"})).await;
+
+    let on = |d: &Value| -> Vec<String> {
+        d["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let file = |path: &str| format!("/api/files/{}", url_path(path));
+
+    // 改那一条的提议在那一条所在的文件上，带正文、版本号。
+    let d = get(&f, &file("role-macro/数据源.md")).await;
+    assert_eq!(on(&d), std::slice::from_ref(&update));
+    let p = &d["proposals"][0];
+    assert_eq!(p["action"], "update");
+    assert_eq!(p["item_id"], MACRO);
+    assert_eq!(p["body"], "CPI、PPI 都用国家统计局的数。");
+    assert_eq!(p["base_revision"], 1);
+    assert_eq!(p["current_revision"], 1);
+    assert_eq!(p["stale"], false);
+    assert_eq!(p["reason"], "PPI 也是");
+    assert!(p["promotion"].is_null());
+    // 归档的在日历那页；新建的在默认写进的文件上。
+    assert_eq!(
+        on(&get(&f, &file("role-macro/日历.md")).await),
+        std::slice::from_ref(&archive)
+    );
+    let d = get(&f, &file("role-macro/事实.md")).await;
+    assert_eq!(on(&d), std::slice::from_ref(&create));
+    assert!(d["proposals"][0]["item_id"].is_null());
+    assert_eq!(d["proposals"][0]["tags"], json!(["口径"]));
+    // 别的页上没有。
+    assert_eq!(
+        on(&get(&f, &file("org/规矩.md")).await),
+        Vec::<String>::new()
+    );
+
+    // 提议之后那一条被人改了：标出来。
+    let r = post(
+        &f,
+        &format!("/api/items/{MACRO}/edit"),
+        json!({"base_revision": 1, "body": "CPI 用国家统计局的数，季调前的。"}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    f.live.refresh().await.unwrap();
+    let d = get(&f, &file("role-macro/数据源.md")).await;
+    assert_eq!(d["proposals"][0]["stale"], true);
+    assert_eq!(d["proposals"][0]["current_revision"], 2);
+
+    // 在这一页上接受、拒绝，走的是同一个接口：处理完就不在页上了。
+    let r = post(
+        &f,
+        &format!("/api/proposals/{update}/accept"),
+        json!({"over": 2, "body": "CPI、PPI 都用国家统计局的数，季调前的。"}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let r = post(
+        &f,
+        &format!("/api/proposals/{archive}/reject"),
+        json!({"note": "还要用"}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    f.live.refresh().await.unwrap();
+    let d = get(&f, &file("role-macro/数据源.md")).await;
+    assert!(on(&d).is_empty());
+    assert_eq!(
+        d["items"][0]["body"],
+        "CPI、PPI 都用国家统计局的数，季调前的。"
+    );
+    assert!(on(&get(&f, &file("role-macro/日历.md")).await).is_empty());
+    let d = get(&f, &format!("/api/proposals/{update}")).await;
+    assert_eq!(d["proposal"]["status"], "accepted");
+    assert!(
+        d["proposal"]["decided_by"]
+            .as_str()
+            .unwrap()
+            .starts_with("王审核")
+    );
+    let d = get(&f, &format!("/api/proposals/{archive}")).await;
+    assert_eq!(d["proposal"]["status"], "rejected");
+    assert_eq!(d["proposal"]["decision_note"], "还要用");
+    // 新建的那条还在它的页上。
+    assert_eq!(on(&get(&f, &file("role-macro/事实.md")).await), [create]);
+}

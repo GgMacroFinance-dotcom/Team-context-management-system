@@ -3,6 +3,7 @@
 //   npm run bench
 import { performance } from "node:perf_hooks";
 
+import { diffMarkdown } from "../src/diff.ts";
 import { toDoc, toMarkdown } from "../src/markdown.ts";
 
 function body(seed: number): string {
@@ -43,3 +44,15 @@ for (let r = 0; r < 30; r++) {
 runs.sort((a, b) => a - b);
 const pct = (p: number) => runs[Math.min(runs.length - 1, Math.floor(runs.length * p))].toFixed(1);
 console.log(`100 条（共 ${chars} 字）读进来再写回去：中位数 ${pct(0.5)} 毫秒，p95 ${pct(0.95)} 毫秒（30 遍，含前几遍的预热）`);
+
+// 提议的差异（E4）：每条改一句、加一段，100 条都比一遍（一页上 100 条都有提议时打开要算这么多）。
+const changed = bodies.map((b, i) => `${b.replace("环比按上月算", `环比按上月算，第 ${i} 条改过`)}\n\n新加的一段 ${i}。`);
+const diffRuns: number[] = [];
+for (let r = 0; r < 30; r++) {
+  const t = performance.now();
+  for (let i = 0; i < bodies.length; i++) diffMarkdown(bodies[i], changed[i]);
+  diffRuns.push(performance.now() - t);
+}
+diffRuns.sort((a, b) => a - b);
+const dpct = (p: number) => diffRuns[Math.min(diffRuns.length - 1, Math.floor(diffRuns.length * p))].toFixed(1);
+console.log(`100 条提议和现在的比出差异：中位数 ${dpct(0.5)} 毫秒，p95 ${dpct(0.95)} 毫秒（30 遍）`);

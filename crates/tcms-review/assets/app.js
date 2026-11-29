@@ -296,6 +296,8 @@
         ["证据", p.evidence.length ? h("ul", {}, p.evidence.map((e) => h("li", {}, e))) : null],
         ["脱敏", p.redacted ? `抹掉了 ${p.redacted} 处像密钥的内容` : null],
         ["处理", open ? null : `${STATUS[p.status]}：${p.decided_by || "-"}，${p.decided_at || "-"} UTC${p.decision_note ? "，备注：" + p.decision_note : ""}`],
+        // 编辑器里那一页上也能处理（docs/editor.md E4）：要改的那条所在的文件，新建的默认写进的文件。
+        ["在页上看", open && (cur ? cur.path : d.default_file) ? h("a", { href: fileHref(cur ? cur.path : d.default_file) }, cur ? cur.path : d.default_file) : null],
         ["写成", p.result_item ? h("a", { href: `#/items/${enc(p.result_item)}` }, p.result_item) : null],
         ["提交", p.result_commit ? h("code", {}, p.result_commit) : null],
       ])),
@@ -674,6 +676,9 @@
     const list = h("div", {});
     const sections = d.items.map((it, i) => fileSection(d, it, editor, handles, i, page, list));
     list.replaceChildren(...sections);
+    // 提议新加进这一页的（批准以后写在这个文件的最后）。
+    const fresh = (d.proposals || []).filter((p) => !p.item_id).map((p) =>
+      h("section", { class: "panel item-section proposal-new", "data-new-proposal": p.id }, proposalBox(d, null, p, editor)));
     page.openNew = (at) => newItem(d, editor, handles, page, list, at);
     const addLast = page.ready
       ? h("div", { class: "actions page-tools" },
@@ -690,6 +695,7 @@
       d.warnings.length ? h("div", { class: "note warn" }, d.warnings.map((w) => h("div", {}, `${w.line ? `第 ${w.line} 行：` : ""}${w.message}`))) : null,
       sections.length ? list : h("div", { class: "panel empty" }, d.missing ? "这一页还是空的。" : "这个文件里没有条目。"),
       sections.length ? null : list,
+      fresh.length ? h("div", { class: "new-proposals" }, h("h2", {}, "提议新加的"), fresh) : null,
       pageStatus, addLast);
     views = handles;
   }
@@ -814,6 +820,156 @@
     editing = { dirty: () => !!title.value.trim() || ed.dirty(), destroy: () => ed.destroy() };
     lockOthers(form);
     title.focus();
+  }
+
+  // 这一页上待审核的一条提议（docs/editor.md E4）：在要改的那一条下面标出差异（新建的单独一块，全是加的），
+  // 就地接受、改了再接受、拒绝。走的是审核页同样的接口（/api/proposals/{id}/accept、reject），结果和审计都一样。
+  function proposalBox(d, it, p, editor) {
+    const holder = h("div", { class: "blocks" });
+    const status = h("div", { role: "status" });
+    const actions = h("div", { class: "actions" });
+    const gone = p.item_id && !it;
+    const over = p.stale ? h("input", { type: "checkbox", class: "proposal-over" }) : null;
+    const overValue = () => (over && over.checked ? p.current_revision : undefined);
+    const who = p.proposer_role ? `${p.proposer_name}（岗位 ${p.proposer_role}）` : `${p.proposer_name}（审核的人）`;
+    const what = p.promotion ? "晋升" : (ACTION[p.action] || p.action);
+
+    // 标题、标签、复核日期改了的，一行一行写出来；正文的差异显示成块。
+    const props = [];
+    const change = (label, from, to) => {
+      if (from === to) return;
+      props.push(h("div", { class: "prop-change" }, `${label}：`,
+        from ? h("del", { class: "diff-removed" }, from) : null, from && to ? " → " : null,
+        to ? h("ins", { class: "diff-added" }, to) : null));
+    };
+    if (p.action === "create") {
+      change("标题", "", p.title);
+      change("类型", "", kindWord(p.kind));
+      change("标签", "", p.tags.join("、"));
+      change("复核", "", p.review_by || "");
+    } else if (it && p.action !== "archive") {
+      change("标题", it.title, p.title);
+      change("标签", it.tags.join("、"), p.tags.join("、"));
+      change("复核", it.review_by || "", p.review_by || "");
+    }
+
+    let shown = null;
+    function showChanges() {
+      if (shown) shown.destroy();
+      const before = it ? it.body : "";
+      const after = p.action === "archive" ? "" : p.body;
+      shown = editor.showDiff(holder, before, after, { assets: assetsFor(d.path), mentions: mentionsFor() });
+      if (!shown.ok) {
+        holder.replaceChildren(h("div", { class: "note warn" }, `提议的正文里有${shown.unsupported.join("、")}，编辑器表示不了，下面是原文。`),
+          h("pre", { class: "body" }, after || "（空）"));
+      } else if (shown.same && p.action !== "archive") {
+        holder.replaceChildren(h("p", { class: "muted small" }, "正文没有改。"));
+      }
+    }
+
+    async function send(path, payload, okText) {
+      if (p.stale && path.endsWith("/accept") && !over.checked) {
+        status.replaceChildren(h("div", { class: "note err", role: "alert" }, `先勾上“我看过现在的第 ${p.current_revision} 版”。`));
+        return false;
+      }
+      actions.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+      status.replaceChildren(h("p", { class: "muted" }, "正在处理…"));
+      try {
+        const r = await api("POST", path, payload);
+        editing = null;
+        const where = r.path ? `，写进 ${r.path}，提交 ${short(r.commit)}` : "";
+        await showFile(d.path, `${okText}「${p.title}」${where}${remoteNote(r.remote)}。`, r.commit ? { commit: r.commit } : undefined);
+        return true;
+      } catch (e) {
+        actions.querySelectorAll("button").forEach((b) => { b.disabled = false; });
+        if (e.status === 401) return false;
+        let msg = e.message;
+        if (e.body.code === "stale") msg += "（重新打开这一页看现在的内容）";
+        status.replaceChildren(h("div", { class: "note err", role: "alert" }, msg));
+        return false;
+      }
+    }
+    const accept = () => send(`/api/proposals/${enc(p.id)}/accept`, { over: overValue() }, "已接受");
+
+    // 改了再接受：提议的正文放进编辑器里改，标题在旁边。
+    function startEdit() {
+      if (editing) {
+        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一处：先保存或放弃正在改的那条。"));
+        return;
+      }
+      const title = h("input", { type: "text", class: "prop-title", value: p.title, "aria-label": "标题" });
+      const note = h("input", { type: "text", class: "accept-note", placeholder: "可以不写", "aria-label": "备注" });
+      const box = h("div", { class: "blocks" });
+      const ed = editor.editBody(box, p.body, { assets: assetsFor(d.path, status), mentions: mentionsFor() });
+      if (!ed.ok) {
+        status.replaceChildren(h("div", { class: "note err", role: "alert" }, `提议的正文里有${ed.unsupported.join("、")}，编辑器表示不了，到审核页里改。`));
+        return;
+      }
+      if (shown) { shown.destroy(); shown = null; }
+      editing = { dirty: () => ed.dirty() || title.value !== p.title, destroy: () => ed.destroy() };
+      holder.replaceChildren(h("div", { class: "edit-grid" }, box,
+        h("div", { class: "props" }, h("label", {}, "标题", title), h("label", {}, "备注（记进审计）", note))));
+      const save = h("button", { type: "button", class: "primary", onclick: async () => {
+        const t = title.value.trim();
+        if (!t) {
+          status.replaceChildren(h("div", { class: "note err", role: "alert" }, "标题不能空着。"));
+          return;
+        }
+        const payload = { over: overValue(), note: note.value };
+        if (t !== p.title) payload.title = t;
+        if (ed.dirty()) payload.body = ed.markdown();
+        if (!await send(`/api/proposals/${enc(p.id)}/accept`, payload, "已改好并接受")) save.disabled = false;
+      } }, "保存并接受");
+      const cancel = h("button", { type: "button", class: "secondary", onclick: () => {
+        ed.destroy();
+        editing = null;
+        status.replaceChildren();
+        showChanges();
+        buttons();
+        unlockAll();
+      } }, "放弃");
+      actions.replaceChildren(save, cancel);
+      status.replaceChildren(h("p", { class: "muted small" }, "改的是提议的正文；保存会接受这条提议，写成上下文仓库里的一个提交。"));
+      lockOthers(actions);
+      ed.focus();
+    }
+
+    function startReject() {
+      const why = h("input", { type: "text", class: "reject-note", placeholder: "比如：重复了、说法不对", "aria-label": "为什么拒绝" });
+      status.replaceChildren(h("form", { class: "stack", onsubmit: (ev) => {
+        ev.preventDefault();
+        send(`/api/proposals/${enc(p.id)}/reject`, { note: why.value }, "已拒绝");
+      } },
+      h("label", {}, "为什么拒绝（记进审计）", why),
+      h("div", { class: "actions" }, h("button", { type: "submit", class: "danger" }, "拒绝这条提议"))));
+      why.focus();
+    }
+
+    function buttons() {
+      actions.replaceChildren(
+        gone ? null : h("button", { type: "button", class: "primary", onclick: accept }, p.action === "archive" ? "接受（归档）" : "接受"),
+        gone || p.action === "archive" ? null : h("button", { type: "button", class: "secondary", onclick: startEdit }, "改了再接受"),
+        h("button", { type: "button", class: "danger", onclick: startReject }, "拒绝"),
+        h("a", { class: "small", href: `#/proposals/${enc(p.id)}` }, "在审核页看"));
+    }
+
+    showChanges();
+    buttons();
+    const head = p.action === "create" ? `提议新加一条：${p.title}`
+      : p.action === "archive" ? "提议归档这一条"
+        : p.promotion ? `提议把这一条晋升到 ${p.promotion.to}` : `${what}提议`;
+    return h("div", { class: "proposal", "data-proposal": p.id },
+      h("h3", {}, head),
+      h("div", { class: "meta" },
+        h("span", {}, who), h("span", {}, `${p.created_at} UTC`),
+        p.conflicts ? h("span", {}, `有 ${p.conflicts} 条相近的条目，到审核页对照`) : null),
+      p.reason ? h("p", { class: "small" }, `理由：${p.reason}`) : null,
+      p.promotion ? h("div", { class: "note" }, `批准以后写进 ${p.promotion.to} 的一条新的，这一条变成被取代。`) : null,
+      p.stale ? h("div", { class: "note warn" },
+        `这一条在提议之后被人改过：提议时是第 ${p.base_revision} 版，现在是第 ${p.current_revision} 版。下面是和现在的比，接受会写成提议的样子；要保留别人的改动，用“改了再接受”。`,
+        h("label", { class: "inline" }, over, ` 我看过现在的第 ${p.current_revision} 版，照样接受`)) : null,
+      props.length ? h("div", { class: "prop-changes" }, props) : null,
+      holder, actions, status);
   }
 
   // 文件里的一条：平时只读显示；点“改这一条”换成编辑器，旁边是标题、标签、复核日期。保存走 /api/items/{id}/edit，
@@ -986,6 +1142,7 @@
     }
 
     readOnly();
+    const offers = (d.proposals || []).filter((p) => it.id && p.item_id === it.id);
     const sectionEl = h("section", { class: "panel item-section", "data-item": it.id || "" },
       h("h2", { class: "item-head" },
         dragHandle(),
@@ -994,8 +1151,10 @@
         badge(kindWord(it.kind)),
         h("span", {}, it.id ? `第 ${it.revision ?? "?"} 版` : "还没有 id（tcms assign-ids），先不能改"),
         it.tags.length ? h("span", {}, it.tags.join("、")) : null,
-        it.review_by ? h("span", {}, `复核 ${it.review_by}`) : null),
-      body, actions, status);
+        it.review_by ? h("span", {}, `复核 ${it.review_by}`) : null,
+        offers.length ? badge(`${offers.length} 条提议待审核`, "open") : null),
+      body, actions, status,
+      offers.map((p) => proposalBox(d, it, p, editor)));
     dropTarget();
     return sectionEl;
 
