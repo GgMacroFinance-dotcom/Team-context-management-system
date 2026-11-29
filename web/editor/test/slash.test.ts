@@ -10,7 +10,7 @@ const withSlash = (md: string) => open(md, [slashPlugin(), ...editPlugins()]);
 
 test("筛选：中文名、英文、拼音首字母、记号", () => {
   const ids = (q: string) => filterSlash(q).map((it) => it.id);
-  assert.equal(filterSlash("").length, 11);
+  assert.equal(filterSlash("").length, 12);
   assert.deepEqual(ids("标题"), ["h3", "h4", "h5", "h6"]);
   assert.deepEqual(ids("h4"), ["h4"]);
   assert.deepEqual(ids("db"), ["task"]);

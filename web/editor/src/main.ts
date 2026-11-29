@@ -9,7 +9,7 @@ import { UnsupportedError, toDoc } from "./markdown.ts";
 export interface Shown {
   /** 显示成块了没有。 */
   ok: boolean;
-  /** 显示不了时，正文里第一版表示不了的写法（表格、图片、HTML）。 */
+  /** 显示不了时，正文里还表示不了的写法（图片、HTML）。 */
   unsupported: string[];
   destroy(): void;
 }

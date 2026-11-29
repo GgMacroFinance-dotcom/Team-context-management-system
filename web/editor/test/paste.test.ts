@@ -29,8 +29,8 @@ test("粘贴一行字：接在光标所在的段落里，不另起一段", () =>
   assert.equal(pasteAtEnd("前面", "后面有*斜体*"), "前面后面有*斜体*");
 });
 
-test("有表格、图片、HTML 的文本不当 Markdown 读，空文本也不读", () => {
-  assert.equal(markdownSlice("| a |\n| --- |\n| 1 |"), null);
+test("有图片、HTML 的文本不当 Markdown 读，空文本也不读；表格照 Markdown 读", () => {
+  assert.equal(markdownSlice("| a |\n| --- |\n| 1 |")?.content.firstChild?.type.name, "table");
   assert.equal(markdownSlice("![图](a.png)"), null);
   assert.equal(markdownSlice("<div>x</div>"), null);
   assert.equal(markdownSlice("  \n"), null);

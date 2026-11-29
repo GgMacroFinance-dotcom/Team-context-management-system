@@ -4,21 +4,21 @@
 // 几种块换成我们的写法。写回的样子是“规范写法”，规则见 `normalize` 上面的说明：照规范写法写的正文，
 // 读进来再写出去一字不差；别的写法读进来再写出去会变成规范写法，但再来一遍就不变了。
 //
-// 表、图片、HTML 这几种写法第一版表示不了（`unsupported`），这样的条目编辑器只读，不会改坏。
+// 表格是 GFM 的写法（E3）。图片、HTML 这几种写法还表示不了（`unsupported`），这样的条目编辑器只读，不会改坏。
 
 import MarkdownIt from "markdown-it";
 import type { Token } from "markdown-it";
 import { MarkdownParser, MarkdownSerializer, defaultMarkdownSerializer } from "prosemirror-markdown";
 import type { Node } from "prosemirror-model";
 
-import { MAX_HEADING, MIN_HEADING, schema } from "./schema.ts";
+import { type Align, MAX_HEADING, MIN_HEADING, schema } from "./schema.ts";
 
 // 待办：列表项的第一段以 `[ ] `、`[x] `（或 `[X] `）开头。
 const TASK = /^\[([ xX])\] /;
 
 function tokenizer() {
   // html 打开只是为了认出来、标成表示不了；linkify 不开，不把正文里的网址悄悄变成链接。
-  const md = new MarkdownIt("commonmark", { html: true }).enable("strikethrough");
+  const md = new MarkdownIt("commonmark", { html: true }).enable(["strikethrough", "table"]);
   // 软换行原样留成换行（prosemirror-markdown 默认换成空格，中文里会多出空格，写回也会把行并起来）。
   md.core.ruler.push("tcms_softbreak", (state) => {
     for (const block of state.tokens) {
@@ -46,10 +46,29 @@ function tokenizer() {
       first.content = first.content.slice(m[0].length);
     }
   });
+  // 表格的格子里只有行内的字：在外面包一层段落，和 schema 里格子的内容（一段）对上。
+  md.core.ruler.push("tcms_table_cells", (state) => {
+    const out: Token[] = [];
+    for (const t of state.tokens) {
+      out.push(t);
+      if (t.type === "th_open" || t.type === "td_open") {
+        out.push(new state.Token("paragraph_open", "p", 1));
+      } else if (t.type === "th_close" || t.type === "td_close") {
+        out.splice(out.length - 1, 0, new state.Token("paragraph_close", "p", -1));
+      }
+    }
+    state.tokens = out;
+  });
   return md;
 }
 
 const md = tokenizer();
+
+/** markdown-it 把列的对齐写成 `style="text-align:left"`。 */
+function alignOf(tok: Token): Align {
+  const m = /text-align:\s*(left|center|right)/.exec(String(tok.attrGet("style") ?? ""));
+  return m ? (m[1] as Align) : null;
+}
 
 function listIsTight(tokens: Token[], i: number): boolean {
   while (++i < tokens.length) {
@@ -90,6 +109,12 @@ const parser = new MarkdownParser(schema, md, {
     block: "list_item",
     getAttrs: (tok) => ({ checked: tok.meta?.checked ?? null }),
   },
+  table: { block: "table" },
+  thead: { ignore: true },
+  tbody: { ignore: true },
+  tr: { block: "table_row" },
+  th: { block: "table_header", getAttrs: (tok) => ({ align: alignOf(tok) }) },
+  td: { block: "table_cell", getAttrs: (tok) => ({ align: alignOf(tok) }) },
   hardbreak: { node: "hard_break" },
   em: { mark: "em" },
   strong: { mark: "strong" },
@@ -122,6 +147,13 @@ const serializer = new MarkdownSerializer(
       state.write("---");
       state.closeBlock(node);
     },
+    table(state, node) {
+      for (const [i, line] of tableLines(node).entries()) {
+        if (i) state.ensureNewLine();
+        state.write(line);
+      }
+      state.closeBlock(node);
+    },
   },
   {
     ...base.marks,
@@ -131,6 +163,41 @@ const serializer = new MarkdownSerializer(
   },
 );
 
+const DELIMITER: Record<string, string> = { left: ":---", center: ":---:", right: "---:" };
+
+/** 一格里的字：行内写法照常，换行换成空格（GFM 的格子只有一行），`|` 转义。 */
+function cellText(cell: Node): string {
+  const para = cell.firstChild;
+  if (!para || !para.content.size) return "";
+  const text = serializer.serialize(schema.node("doc", null, [para]));
+  return text.replace(/\\?\n/g, " ").replace(/\|/g, "\\|").trim();
+}
+
+/**
+ * 表格的规范写法：每行 `| 格 | 格 |`，第二行是分隔行（`---`、`:---`、`:---:`、`---:`，照第一行每一格的对齐），
+ * 每行的格数和第一行一样（少的补空格子，多的去掉）。第一行总是表头。
+ */
+function tableLines(node: Node): string[] {
+  const rows: string[][] = [];
+  const aligns: Align[] = [];
+  node.forEach((row, _o, r) => {
+    const cells: string[] = [];
+    row.forEach((cell) => {
+      cells.push(cellText(cell));
+      if (r === 0) aligns.push(cell.attrs.align as Align);
+    });
+    rows.push(cells);
+  });
+  const width = aligns.length;
+  const line = (cells: string[]) =>
+    `| ${Array.from({ length: width }, (_, i) => cells[i] ?? "").join(" | ")} |`.replace(/ {2}\|/g, " |");
+  return [
+    line(rows[0] ?? []),
+    `| ${aligns.map((a) => (a ? DELIMITER[a] : "---")).join(" | ")} |`,
+    ...rows.slice(1).map(line),
+  ];
+}
+
 /** 正文里第一版表示不了的写法（去重，按出现的先后）。空的就能编辑。 */
 export function unsupported(markdown: string): string[] {
   const found: string[] = [];
@@ -139,14 +206,12 @@ export function unsupported(markdown: string): string[] {
   };
   const walk = (tokens: Token[]) => {
     for (const t of tokens) {
-      if (t.type === "table_open") add("表格");
-      else if (t.type === "html_block" || t.type === "html_inline") add("HTML");
+      if (t.type === "html_block" || t.type === "html_inline") add("HTML");
       else if (t.type === "image") add("图片");
       if (t.children) walk(t.children);
     }
   };
-  // 表格在 commonmark 预设里没开，单独开一份认表格。
-  walk(new MarkdownIt("commonmark", { html: true }).enable(["strikethrough", "table"]).parse(markdown, {}));
+  walk(md.parse(markdown, {}));
   return found;
 }
 

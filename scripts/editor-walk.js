@@ -1,6 +1,6 @@
 // 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条、用 Markdown 快捷输入加块、
 // 勾待办、撤销、保存成提交；别人先改了时停下、两边都列出来；粘贴网页、代码编辑器里的 Markdown、纯文本，复制出来是 Markdown；
-// 斜杠菜单、编辑时改标题和标签、草稿（点到别处再回来接着改）；整页：上移下移、加一条、归档，别人先改了时整页停下。
+// 表格（加行、跳格、对齐）；斜杠菜单、编辑时改标题和标签、草稿（点到别处再回来接着改）；整页：上移下移、加一条、归档，别人先改了时整页停下。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/editor-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -126,8 +126,24 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   await page.waitForFunction(() => document.querySelector('section[data-item="ctx_01JDX4M6Q8FFFFFFFFFFFFFFFF"]')?.textContent.includes('别人改的正文。'));
   check(true, '重新打开是现在的版本');
 
-  // 有表格的那条不给改。
-  check(await section('ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG').getByRole('button', { name: '改这一条' }).count() === 0, '有表格的那条不给改');
+  // 表格（E3）：有表格的那条能改了。点进格子，回车到下一行（最后一行时加一行），Tab 跳格，工具栏让一列靠右。
+  const TBL = 'ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG';
+  check(await section(TBL).locator('.tcms-body table th', { hasText: '指标' }).count() === 1, '表格显示成表格');
+  await section(TBL).getByRole('button', { name: '改这一条' }).click();
+  await editor(TBL).locator('td', { hasText: 'CPI' }).click();
+  await page.keyboard.press('End');
+  await page.waitForTimeout(100);
+  check(await page.locator('.table-menu').isVisible(), '光标在表格里时有表格工具栏');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('PPI');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('每月 9 日');
+  await page.locator('.table-menu').getByRole('button', { name: '这一列靠右' }).click();
+  await shot('02b-table');
+  await section(TBL).getByRole('button', { name: '保存' }).click();
+  check(await saved('已保存「常用指标」：第 2 版'), '改表格保存成第 2 版');
+  check(fileText().includes('| 指标 | 发布日 |\n| --- | ---: |\n| CPI | 每月 9 日 |\n| PPI | 每月 9 日 |'), '文件里表格加了一行、第二列靠右');
+  check(await page.locator('.table-menu').isHidden(), '保存以后工具栏收起来');
 
   // 粘贴：网页、代码编辑器复制的 Markdown（HTML 只是上了色）、纯文本 Markdown。
   const paste = (id, data) => editor(id).evaluate((el, d) => {
@@ -141,14 +157,14 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   await page.keyboard.press('Enter');
   await page.keyboard.press('Enter');
   await paste(RULE, {
-    'text/plain': '网页标题 一段粗 网页待办 x = 1 表里的字',
-    'text/html': '<meta charset="utf-8"><h1>网页标题</h1><p>一段<b>粗</b></p><ul class="contains-task-list"><li class="task-list-item"><input type="checkbox" checked disabled> 网页待办</li></ul><pre><code class="language-py">x = 1</code></pre><table><tr><td>表里的字</td></tr></table>',
+    'text/plain': '网页标题 一段粗 网页待办 x = 1 表头 表里的字 表后面的一段',
+    'text/html': '<meta charset="utf-8"><h1>网页标题</h1><p>一段<b>粗</b></p><ul class="contains-task-list"><li class="task-list-item"><input type="checkbox" checked disabled> 网页待办</li></ul><pre><code class="language-py">x = 1</code></pre><table><tr><th>表头</th></tr><tr><td>表里的字</td></tr></table><p>表后面的一段</p>',
   });
   check(await editor(RULE).locator('h3', { hasText: '网页标题' }).count() === 1, '粘贴网页：一级标题降成三级');
   check(await editor(RULE).locator('strong', { hasText: '粗' }).count() === 1, '粘贴网页：粗体');
   check(await editor(RULE).locator('li[data-checked=true]', { hasText: '网页待办' }).count() === 1, '粘贴网页：带勾选框的列表项是勾了的待办');
   check(await editor(RULE).locator('pre[data-params=py]').count() === 1, '粘贴网页：代码块带上语言');
-  check((await editor(RULE).textContent()).includes('表里的字'), '粘贴网页：表格放不进来，里面的字留下');
+  check(await editor(RULE).locator('table td', { hasText: '表里的字' }).count() === 1, '粘贴网页：表格照表格放进来');
   await toEnd(RULE);
   await page.keyboard.press('Enter');
   await page.keyboard.press('Enter');
@@ -175,7 +191,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   await section(RULE).getByRole('button', { name: '保存' }).click();
   check(await saved('已保存「同比怎么算」：第 4 版'), '粘贴以后保存成第 4 版');
   const pasted = fileText();
-  check(pasted.includes('### 网页标题\n\n一段**粗**\n\n- [x] 网页待办\n\n```py\nx = 1\n```'), '文件里是粘进来的块');
+  check(pasted.includes('### 网页标题\n\n一段**粗**\n\n- [x] 网页待办\n\n```py\nx = 1\n```\n\n| 表头 |\n| --- |\n| 表里的字 |\n\n表后面的一段'), '文件里是粘进来的块，表格是 Markdown 表格');
   check(pasted.includes('### 从编辑器来\n\n- 甲\n- 乙') && pasted.includes('只有纯文本的**粗体**'), '文件里有粘进来的 Markdown');
   await shot('03-pasted');
 
@@ -185,7 +201,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   await page.keyboard.press('Enter');
   await page.keyboard.type('/');
   await page.waitForSelector('.slash-menu:not([hidden]) .slash-item');
-  check(await page.locator('.slash-menu .slash-item').count() === 11, '行首打 / 弹出斜杠菜单');
+  check(await page.locator('.slash-menu .slash-item').count() === 12, '行首打 / 弹出斜杠菜单');
   await page.keyboard.type('db');
   check(await page.locator('.slash-menu .slash-item').count() === 1, '接着打字筛选');
   await shot('04-slash');
