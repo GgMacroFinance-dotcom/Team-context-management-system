@@ -7,11 +7,13 @@
 //! - 图片、附件（`docs/editor.md` E3）：`POST /api/assets?name=<文件名>` 上传（请求体就是文件），放进上下文仓库的
 //!   `assets/`；`GET /api/assets/{名字}` 取回来，也要令牌。
 //! - 批准、改单条要写 git：放在一个专门的线程里排队做（[`Writer`]），和命令行的 `tcms accept` 排在同一个提交队列里。
+//! - `/collab/{条目 id}`：多人同时改一条（`docs/editor.md` E5），WebSocket，连上以后第一条消息给令牌。
 //! - `/hooks/push`：远端推送的 webhook（[`push_hook`]，配了 `TCMS_WEBHOOK_SECRET` 和远端时才有），签名对了马上同步一次。
 //!
 //! 第一版审核的人能看、能处理所有范围。
 
 mod api;
+mod collab;
 mod hooks;
 mod writer;
 
@@ -25,6 +27,7 @@ use axum::routing::{get, post};
 use http::{HeaderValue, StatusCode, header};
 use tcms_mcp::{Live, bearer};
 
+pub use collab::relay_bench;
 pub use hooks::{MIN_SECRET_LEN, push_hook};
 pub use writer::{Contact, RemoteStatus, Writer};
 
@@ -53,6 +56,8 @@ pub const DEFAULT_MAX_ASSET_BYTES: usize = 5 * 1024 * 1024;
 #[derive(Clone)]
 struct AppState {
     live: Arc<Live>,
+    /// 多人同时改一条的房间（`docs/editor.md` E5）。
+    collab: Arc<collab::Rooms>,
     writer: Writer,
     author_email: String,
     max_asset_bytes: usize,
@@ -81,6 +86,7 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
     };
     let state = AppState {
         live,
+        collab: Arc::default(),
         writer,
         author_email,
         max_asset_bytes,
@@ -109,7 +115,7 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
             state.clone(),
             require_reviewer,
         ))
-        .with_state(state);
+        .with_state(state.clone());
     let pages = Router::new()
         .route("/", get(|| async { Redirect::to("/review") }))
         .route(
@@ -132,9 +138,14 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
             "/review/editor/LICENSES.txt",
             get(|| async { asset(EDITOR_LICENSES, "text/plain; charset=utf-8") }),
         );
+    // 多人同时改（WebSocket）：浏览器带不了 Authorization，连上以后第一条消息里给令牌，见 collab.rs。
+    let collab = Router::new()
+        .route("/collab/{id}", get(collab::socket))
+        .with_state(state);
     let hosts = Arc::new(allowed_hosts(&options.allowed_hosts));
     pages
         .merge(api)
+        .merge(collab)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(hosts, check_host))
 }
