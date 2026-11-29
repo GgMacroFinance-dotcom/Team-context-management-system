@@ -5,7 +5,7 @@
 #   TCMS_DATABASE_URL=postgres://... scripts/review-demo.sh [目录] [端口]
 #
 # 用 schema tcms_demo（每次先用 psql 删掉重建），目录默认 ./tcms-demo（每次清空），端口默认 7351。
-# Ctrl-C 停服务。演示用的令牌写在目录里的 reviewer.txt、agent.txt。
+# Ctrl-C 停服务。演示用的令牌写在目录里的 reviewer.txt、reviewer2.txt、agent.txt。
 set -euo pipefail
 
 : "${TCMS_DATABASE_URL:?要先设 TCMS_DATABASE_URL}"
@@ -76,6 +76,8 @@ psql "$TCMS_DATABASE_URL" -qc "DROP SCHEMA IF EXISTS tcms_demo CASCADE" 2>/dev/n
 secret() { python3 -c 'import json,sys; print(json.load(sys.stdin)["secret"])'; }
 "$TCMS" token add --name "I.P. 宏观" --role macro --json | secret > agent.txt
 "$TCMS" token add --reviewer --name "王审核" --json | secret > reviewer.txt
+# 第二个审核的人：两个人同时改一条（scripts/collab-walk.js）用。
+"$TCMS" token add --reviewer --name "李审核" --json | secret > reviewer2.txt
 
 "$TCMS" serve --listen "127.0.0.1:$PORT" > serve.log 2>&1 &
 SERVER=$!

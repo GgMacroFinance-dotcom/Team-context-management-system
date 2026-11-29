@@ -31,7 +31,7 @@ export interface CannotEdit {
 }
 
 /** 点待办前面的方框（`li` 本身，不是里面的字）勾上、取消。 */
-const taskClick = new Plugin({
+export const taskClick = new Plugin({
   props: {
     handleClickOn(view, _pos, node, nodePos, event, direct) {
       if (!direct || node.type !== schema.nodes.list_item || node.attrs.checked === null) return false;
@@ -43,7 +43,7 @@ const taskClick = new Plugin({
 });
 
 /** 粘贴、复制（规则见 paste.ts）。 */
-const clipboard = new Plugin({
+export const clipboardPlugin = new Plugin({
   props: {
     // 返回空时 prosemirror-view 照纯文本一行一段放进去（类型上写的是一定返回 Slice，实际允许空）。
     clipboardTextParser: (text, _context, plain) => (plain ? null : markdownSlice(text)) as unknown as Slice,
@@ -94,7 +94,7 @@ export function editBody(el: HTMLElement, markdown: string, options: EditOptions
     original = "\u0000";
   }
   const view: EditorView = new EditorView(el, {
-    state: EditorState.create({ doc, plugins: [assetsPlugin(options.assets ?? null), mentionPlugin(options.mentions ?? null), slashPlugin(), ...tablePlugins(), ...editPlugins(), taskClick, clipboard] }),
+    state: EditorState.create({ doc, plugins: [assetsPlugin(options.assets ?? null), mentionPlugin(options.mentions ?? null), slashPlugin(), ...tablePlugins(), ...editPlugins(), taskClick, clipboardPlugin] }),
     attributes: { class: "tcms-body editing", spellcheck: "false" },
     dispatchTransaction(tr) {
       view.updateState(view.state.apply(tr));

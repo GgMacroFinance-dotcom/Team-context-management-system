@@ -641,6 +641,13 @@
   window.addEventListener("beforeunload", (ev) => {
     if (editing && !draftsWork && editing.dirty()) ev.preventDefault();
   });
+  // 和别人一起改时光标的颜色：按名字挑一个，同一个人在哪都一样。
+  const CURSOR_COLORS = ["#2f6fdb", "#d9480f", "#2b8a3e", "#ae3ec9", "#c2255c", "#1098ad", "#e67700", "#5f3dc4"];
+  const colorFor = (name) => {
+    let x = 0;
+    for (const ch of name) x = (x * 31 + ch.codePointAt(0)) >>> 0;
+    return CURSOR_COLORS[x % CURSOR_COLORS.length];
+  };
   const splitTags = (v) => v.split(/[,，、]/).map((t) => t.trim()).filter(Boolean);
 
   const filePath = (path) => `/api/files/${path.split("/").map(enc).join("/")}`;
@@ -1026,6 +1033,8 @@
       setHandle(s);
       actions.replaceChildren(editable
         ? h("button", { type: "button", class: "secondary", onclick: () => startEdit(null) }, "改这一条")
+        : null, editable
+        ? h("button", { type: "button", class: "secondary", onclick: startCollab }, "和别人一起改")
         : null, ...tools());
       const draft = editable ? drafts.get(it.id) : null;
       if (draft) {
@@ -1124,6 +1133,111 @@
           if (e.body && e.body.code === "stale") return showStale(ed.markdown(), e, base);
           status.replaceChildren(h("div", { class: "note err", role: "alert" }, e.message));
         }
+      }
+    }
+
+    // 和别人一起改（docs/editor.md E5）：进这一条的房间，别人的改动、光标马上看得到；不用点保存，
+    // 停手几秒服务端写成一个提交（提交者是最后改的人）。“改完了”是马上写、写好了回到只读。
+    // 不存草稿：没写进去的在服务端的房间里，下一个进来的人接着改。
+    function startCollab() {
+      if (editing) {
+        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一处：先保存或放弃正在改的那条。"));
+        return;
+      }
+      const title = h("input", { type: "text", class: "prop-title", value: it.title, "aria-label": "标题" });
+      const tags = h("input", { type: "text", class: "prop-tags", value: it.tags.join("、"), placeholder: "用顿号或逗号隔开", "aria-label": "标签" });
+      const review = h("input", { type: "date", class: "prop-review", value: it.review_by || "", "aria-label": "复核日期" });
+      const state = h("span", { class: "muted small collab-state", role: "status" }, "正在连上…");
+      const people = h("span", { class: "muted small collab-people" });
+      const holder = h("div", { class: "blocks" });
+      const scheme = location.protocol === "https:" ? "wss" : "ws";
+      let last = null;
+      let leaving = null;
+      const c = editor.collabBody(holder, {
+        url: `${scheme}://${location.host}/collab/${enc(it.id)}`,
+        token: token() || "",
+        user: { name: me.name, color: colorFor(me.name) },
+        assets: assetsFor(d.path, status),
+        mentions: mentionsFor(),
+        onStatus: (st) => {
+          last = st;
+          showState(st);
+          if (leaving && st.state !== "live") leaving();
+        },
+        onMeta: (m) => {
+          title.value = m.title;
+          tags.value = m.tags.join("、");
+          review.value = m.review_by;
+        },
+        onPeople: (names) => {
+          const others = [...new Set(names)];
+          people.textContent = others.length ? `${others.join("、")} 也在改` : "现在只有你在改";
+        },
+      });
+      title.addEventListener("input", () => c.setMeta({ title: title.value.trim() }));
+      tags.addEventListener("input", () => c.setMeta({ tags: splitTags(tags.value) }));
+      review.addEventListener("input", () => c.setMeta({ review_by: review.value }));
+      setHandle(c);
+      editing = { dirty: () => c.pending(), destroy: () => c.destroy() };
+      body.replaceChildren(h("div", { class: "edit-grid" },
+        holder,
+        h("div", { class: "props" },
+          h("label", {}, "标题", title),
+          h("label", {}, "标签", tags),
+          h("label", {}, "复核日期（空着表示不用复核）", review))));
+      const done = h("button", { type: "button", class: "primary", onclick: finish }, "改完了");
+      actions.replaceChildren(done, state, people);
+      status.replaceChildren(h("p", { class: "muted small" },
+        "和别人一起改：打的字、光标别人马上看得到；不用点保存，停手几秒就写成上下文仓库里的一个提交（提交者是最后改的人）。点“改完了”马上写，写好了回到只读。Ctrl/⌘-Z 只撤销你自己改的。"));
+      lockOthers(actions);
+
+      function showState(st) {
+        const note = (cls, ...text) => status.replaceChildren(h("div", { class: `note ${cls}`, role: cls === "err" ? "alert" : "status" }, ...text));
+        const reopen = () => h("div", { class: "actions" },
+          h("button", { type: "button", class: "secondary", onclick: () => { c.destroy(); editing = null; showFile(d.path); } }, "重新打开"));
+        switch (st.state) {
+          case "connecting": state.textContent = "正在连上…"; break;
+          case "waiting": state.textContent = `等${st.editors.length ? ` ${st.editors.join("、")} ` : "别人"}把内容准备好…`; break;
+          case "live": state.textContent = `第 ${st.revision} 版，改了会自动写进去`; c.focus(); break;
+          case "saved":
+            state.textContent = st.commit
+              ? `已写进去：第 ${st.revision} 版，提交 ${short(st.commit)}（${st.by}）`
+              : "写进去的和现在的一样，没有新的提交";
+            break;
+          case "stale":
+            state.textContent = "停下了";
+            note("err", `房间外面先改了这一条（现在是第 ${st.current ?? "?"} 版），这里改的不再自动写进去，也没有覆盖。下面是这里改到的正文，要的话复制下来，点“重新打开”从现在的版本开始。`,
+              h("pre", { class: "body" }, c.markdown() || "（空）"), reopen());
+            break;
+          case "error":
+            state.textContent = "没写进去，过一会儿再试";
+            note("err", `写提交出了错：${st.message}`);
+            break;
+          case "closed":
+            state.textContent = "连接断了";
+            if (st.code === 4001) { setToken(null); me = null; showLogin(st.reason || "要重新登录"); return; }
+            note("err", `和服务的连接断了${st.reason ? `（${st.reason}）` : ""}。没写进去的改动在服务端还在，点“重新打开”接着改。`, reopen());
+            break;
+        }
+      }
+
+      // 改完了：让服务端马上写；没有要写的就直接走，等写好（或者停下、出错、断开）了回到只读。
+      function finish() {
+        done.disabled = true;
+        const go = () => {
+          leaving = null;
+          const st = last;
+          c.destroy();
+          editing = null;
+          const flash = st && st.state === "saved" && st.commit
+            ? `已写进去「${title.value.trim() || it.title}」：第 ${st.revision} 版，提交 ${short(st.commit)}。` : undefined;
+          showFile(d.path, flash, flash ? { id: it.id, revision: st.revision } : undefined);
+        };
+        if (!last || last.state !== "live" && last.state !== "saved" || !c.pending()) return go();
+        state.textContent = "正在写进去…";
+        leaving = go;
+        c.flush();
+        setTimeout(() => { if (leaving) go(); }, 15000);
       }
     }
 
