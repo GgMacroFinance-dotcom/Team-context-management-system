@@ -4,7 +4,7 @@
 // 几种块换成我们的写法。写回的样子是“规范写法”，规则见 `normalize` 上面的说明：照规范写法写的正文，
 // 读进来再写出去一字不差；别的写法读进来再写出去会变成规范写法，但再来一遍就不变了。
 //
-// 表格是 GFM 的写法（E3）。图片、HTML 这几种写法还表示不了（`unsupported`），这样的条目编辑器只读，不会改坏。
+// 表格是 GFM 的写法，图片是 `![说明](地址)`（E3）。HTML 还表示不了（`unsupported`），这样的条目编辑器只读，不会改坏。
 
 import MarkdownIt from "markdown-it";
 import type { Token } from "markdown-it";
@@ -59,6 +59,9 @@ function tokenizer() {
     }
     state.tokens = out;
   });
+  // 链接、图片的地址原样留着，不把中文转成 `%E5…`（markdown-it 默认会转，写回去就变了样）。
+  // 只转空白和尖括号（`<a b.pdf>` 这种写法里的空格），写回去才还是一个地址。`javascript:` 这些照旧不认（validateLink）。
+  md.normalizeLink = (url) => url.replace(/[\u0000-\u0020<>\u007f]/g, (c) => encodeURIComponent(c));
   return md;
 }
 
@@ -115,6 +118,14 @@ const parser = new MarkdownParser(schema, md, {
   tr: { block: "table_row" },
   th: { block: "table_header", getAttrs: (tok) => ({ align: alignOf(tok) }) },
   td: { block: "table_cell", getAttrs: (tok) => ({ align: alignOf(tok) }) },
+  image: {
+    node: "image",
+    getAttrs: (tok) => ({
+      src: tok.attrGet("src"),
+      title: tok.attrGet("title") || null,
+      alt: (tok.children ?? []).map((c) => c.content).join("") || null,
+    }),
+  },
   hardbreak: { node: "hard_break" },
   em: { mark: "em" },
   strong: { mark: "strong" },
@@ -207,7 +218,6 @@ export function unsupported(markdown: string): string[] {
   const walk = (tokens: Token[]) => {
     for (const t of tokens) {
       if (t.type === "html_block" || t.type === "html_inline") add("HTML");
-      else if (t.type === "image") add("图片");
       if (t.children) walk(t.children);
     }
   };
@@ -246,6 +256,7 @@ export function toDoc(markdown: string): Node {
  * - 斜体 `*`、粗体 `**`、删除线 `~~`、分隔线 `---`。
  * - 标题用 `###` 这样的井号写法（原来是下划线的也换）。
  * - 换行：段落里的软换行原样留着；硬换行写成行末的反斜杠。
+ * - 图片 `![说明](地址)`，有标题时 `![说明](地址 "标题")`；地址里的中文原样留着。
  */
 export function toMarkdown(doc: Node): string {
   return serializer.serialize(doc, { tightLists: false }).replace(/\n+$/, "");

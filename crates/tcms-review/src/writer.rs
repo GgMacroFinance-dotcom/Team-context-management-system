@@ -1,4 +1,4 @@
-//! 写 git 的那个线程：批准提议、改单条、和远端同步。
+//! 写 git 的那个线程：批准提议、改单条、整页保存、传附件、和远端同步。
 //!
 //! gix 的仓库句柄不能在线程之间共享，批准的过程又要跨好几次等数据库，所以放在一个专门的线程里，
 //! 自己的单线程 tokio 运行时、自己的连接池（和服务的提交队列锁是同一把），一次做一件。
@@ -40,6 +40,13 @@ enum Job {
         actor: String,
         author: Author,
     },
+    AddAsset {
+        name: String,
+        bytes: Vec<u8>,
+        max_bytes: usize,
+        actor: String,
+        author: Author,
+    },
     Sync {
         author: Author,
         /// 记进 [`Contact::what`]：`sync`（定时）或 `push`（收到远端推送）。
@@ -71,7 +78,7 @@ pub struct RemoteStatus {
 pub struct Contact {
     /// 什么时候（Unix 毫秒）。
     pub at_ms: u64,
-    /// `sync`（定时同步）、`push`（收到远端推送后同步）、`accept`（批准）、`edit`（改单条）、`file`（整页保存）。
+    /// `sync`（定时同步）、`push`（收到远端推送后同步）、`accept`（批准）、`edit`（改单条）、`file`（整页保存）、`asset`（传附件）。
     pub what: &'static str,
     pub report: RemoteReport,
 }
@@ -253,6 +260,24 @@ impl Writer {
         .await
     }
 
+    pub(crate) async fn add_asset(
+        &self,
+        name: String,
+        bytes: Vec<u8>,
+        max_bytes: usize,
+        actor: String,
+        author: Author,
+    ) -> Result<Value, ApiError> {
+        self.send(Job::AddAsset {
+            name,
+            bytes,
+            max_bytes,
+            actor,
+            author,
+        })
+        .await
+    }
+
     /// 和远端同步一次（拉、索引、推），排在批准、改单条的同一个队里。没配远端时什么都不做。
     /// 合并提交的作者是 `author`。
     pub async fn sync(&self, author: Author) -> Result<RemoteReport, String> {
@@ -388,6 +413,33 @@ async fn run(
                 "edited": done.edited,
                 "archived": done.archived,
                 "moved": done.moved,
+                "remote": done.remote,
+            }))
+        }
+        Job::AddAsset {
+            name,
+            bytes,
+            max_bytes,
+            actor,
+            author,
+        } => {
+            let by = Committer {
+                actor,
+                author,
+                remote,
+            };
+            let done = tcms_write::add_asset(&repo, store, &name, &bytes, max_bytes, &by)
+                .await
+                .map_err(noted("asset"))?;
+            if let Some(r) = &done.remote {
+                lock(status).record("asset", r);
+            }
+            Ok(json!({
+                "path": done.path,
+                "name": done.name,
+                "bytes": done.bytes,
+                "image": done.image,
+                "commit": done.commit,
                 "remote": done.remote,
             }))
         }

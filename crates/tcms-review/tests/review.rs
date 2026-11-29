@@ -118,6 +118,7 @@ async fn fixture_with(remote: impl FnOnce(&Path) -> Option<Remote>) -> Option<Fi
         ReviewOptions {
             allowed_hosts: vec!["ctx.example.com".to_owned()],
             author_email: "review@example.com".to_owned(),
+            max_asset_bytes: 64 * 1024,
         },
     );
     Some(Fixture {
@@ -1607,4 +1608,191 @@ async fn save_whole_file() {
     )
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+/// 原样发一个请求体（上传附件）。
+async fn send_bytes(app: &Router, path: &str, token: Option<&str>, body: Vec<u8>) -> Reply {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::HOST, "localhost:7341")
+        .header(header::CONTENT_TYPE, "application/octet-stream");
+    if let Some(t) = token {
+        req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let r = app
+        .clone()
+        .oneshot(req.body(Body::from(body)).unwrap())
+        .await
+        .unwrap();
+    let status = r.status();
+    let headers = r.headers().clone();
+    let body = r.into_body().collect().await.unwrap().to_bytes().to_vec();
+    Reply {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn commits(f: &Fixture) -> usize {
+    git(&f.path, &["rev-list", "--count", "HEAD"])
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn upload_and_fetch_assets() {
+    let Some(f) = fixture().await else { return };
+    let png =
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89".to_vec();
+    let before = commits(&f);
+    let up = |name: &str, body: Vec<u8>| {
+        let url = format!("/api/assets?name={}", url_path(name));
+        let f = &f;
+        async move { send_bytes(&f.app, &url, Some(&f.reviewer), body).await }
+    };
+
+    // 传一张图：放进 assets/，一个提交，提交者是审核的人。
+    let r = up("走势 (1).PNG", png.clone()).await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let d = r.json();
+    let path = d["path"].as_str().unwrap().to_owned();
+    assert!(
+        path.starts_with("assets/") && path.ends_with("-走势-1.png"),
+        "{path}"
+    );
+    assert_eq!(d["name"], "走势-1.png");
+    assert_eq!(d["image"], true);
+    assert_eq!(d["bytes"], png.len());
+    assert!(d["commit"].is_string());
+    assert_eq!(commits(&f), before + 1);
+    assert_eq!(
+        git(&f.path, &["log", "-1", "--format=%an <%ae>|%s"]).trim(),
+        "王审核 <review@example.com>|人传附件：走势-1.png"
+    );
+    let head = f.repo.head().unwrap().unwrap();
+    assert_eq!(f.repo.read_file(head, &path).unwrap().unwrap(), png);
+    // 索引跟到了新的提交，条目没变。
+    let page = get(&f, "/api/files/role-macro/%E6%97%A5%E5%8E%86.md").await;
+    assert_eq!(page["items"][0]["revision"], 1);
+
+    // 同一个文件再传一次：还是那一个，不提交。
+    let r = up("走势 (1).PNG", png.clone()).await;
+    assert_eq!(r.json()["path"], path.as_str());
+    assert!(r.json()["commit"].is_null());
+    assert_eq!(commits(&f), before + 1);
+
+    // 取回来：图片照类型回，可以一直缓存；要令牌。
+    let name = path.strip_prefix("assets/").unwrap();
+    let url = format!("/api/assets/{}", url_path(name));
+    let r = send(&f.app, "GET", &url, Some(&f.reviewer), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body, png);
+    assert_eq!(r.headers[header::CONTENT_TYPE], "image/png");
+    assert_eq!(r.headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert!(
+        r.headers[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    assert!(r.headers.get(header::CONTENT_DISPOSITION).is_none());
+    let r = send(&f.app, "GET", &url, None, None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let r = send(&f.app, "GET", &url, Some(&f.agent_secret), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // 附件（svg 也算附件）：当下载，名字去掉哈希。
+    let r = up("季度报告.pdf", b"%PDF-1.4 x".to_vec()).await;
+    let pdf = r.json()["path"].as_str().unwrap().to_owned();
+    assert_eq!(r.json()["image"], false);
+    let r = send(
+        &f.app,
+        "GET",
+        &format!("/api/assets/{}", url_path(&pdf[7..])),
+        Some(&f.reviewer),
+        None,
+    )
+    .await;
+    assert_eq!(r.headers[header::CONTENT_TYPE], "application/octet-stream");
+    assert_eq!(
+        r.headers[header::CONTENT_DISPOSITION],
+        "attachment; filename*=UTF-8''%E5%AD%A3%E5%BA%A6%E6%8A%A5%E5%91%8A.pdf"
+    );
+    let r = up(
+        "图.svg",
+        b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>".to_vec(),
+    )
+    .await;
+    assert_eq!(r.json()["image"], false);
+    let svg = r.json()["path"].as_str().unwrap().to_owned();
+    let r = send(
+        &f.app,
+        "GET",
+        &format!("/api/assets/{}", url_path(&svg[7..])),
+        Some(&f.reviewer),
+        None,
+    )
+    .await;
+    assert_eq!(r.headers[header::CONTENT_TYPE], "application/octet-stream");
+    assert_eq!(commits(&f), before + 3);
+
+    // 不收的：太大、空的、说是图片其实不是、没有名字、agent 的令牌。
+    let r = up("大.bin", vec![1; 64 * 1024 + 1]).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(r.json()["code"], "too_large");
+    let r = up("大.bin", vec![1; 200 * 1024]).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    let r = up("空.txt", Vec::new()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = up("假的.png", b"GIF89a".to_vec()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["error"].as_str().unwrap().contains("内容不是"));
+    let r = send_bytes(&f.app, "/api/assets", Some(&f.reviewer), b"x".to_vec()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = send_bytes(
+        &f.app,
+        "/api/assets?name=a.txt",
+        Some(&f.agent_secret),
+        b"x".to_vec(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(commits(&f), before + 3);
+    // 别的路径取不到：不是 assets/ 下面一层的、没有的。
+    for bad in ["..%2Forg%2F%E8%A7%84%E7%9F%A9.md", ".git", "%2E%2E"] {
+        let r = send(
+            &f.app,
+            "GET",
+            &format!("/api/assets/{bad}"),
+            Some(&f.reviewer),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let r = send(
+        &f.app,
+        "GET",
+        "/api/assets/000000000000-no.png",
+        Some(&f.reviewer),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // 审核页的 CSP 放开了 blob: 的图片（取回来的图片这样显示），别的没变。
+    let r = send(&f.app, "GET", "/review", None, None).await;
+    let csp = r.headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(
+        csp.contains("img-src 'self' blob:;") && csp.contains("default-src 'none'"),
+        "{csp}"
+    );
 }

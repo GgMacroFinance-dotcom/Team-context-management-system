@@ -5,6 +5,7 @@ import type { Slice } from "prosemirror-model";
 import { EditorState, Plugin } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
 
+import { type Assets, assetsPlugin } from "./assets.ts";
 import { editPlugins } from "./commands.ts";
 import { slashPlugin } from "./slash.ts";
 import { tablePlugins } from "./table.ts";
@@ -24,7 +25,7 @@ export interface Editing {
 
 export interface CannotEdit {
   ok: false;
-  /** 正文里还表示不了的写法（图片、HTML）。 */
+  /** 正文里还表示不了的写法（HTML）。 */
   unsupported: string[];
 }
 
@@ -68,6 +69,8 @@ export interface EditOptions {
   onChange?: () => void;
   /** 比“改了没有”用的原文。从草稿接着改时，`markdown` 是草稿、这里是这一条现在的正文。默认就是 `markdown`。 */
   original?: string;
+  /** 显示图片、上传图片和附件用的（审核页给）。不给时图片只写出地址，也不能插图片、附件。 */
+  assets?: Assets;
 }
 
 /** 在 `el` 里打开一条正文来改。 */
@@ -88,7 +91,7 @@ export function editBody(el: HTMLElement, markdown: string, options: EditOptions
     original = "\u0000";
   }
   const view: EditorView = new EditorView(el, {
-    state: EditorState.create({ doc, plugins: [slashPlugin(), ...tablePlugins(), ...editPlugins(), taskClick, clipboard] }),
+    state: EditorState.create({ doc, plugins: [assetsPlugin(options.assets ?? null), slashPlugin(), ...tablePlugins(), ...editPlugins(), taskClick, clipboard] }),
     attributes: { class: "tcms-body editing", spellcheck: "false" },
     dispatchTransaction(tr) {
       view.updateState(view.state.apply(tr));

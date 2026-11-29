@@ -4,6 +4,8 @@
 //!   提交进 `assets/editor/` 的（`docs/editor.md` 第 4 节），也编进程序里，打开整个文件时才加载。
 //! - `/api/...`：网页用的 JSON 接口，每个请求带 `Authorization: Bearer <审核的人的令牌>`。agent 的令牌在这里不认，
 //!   审核的人的令牌在 `/mcp` 也不认，agent 批准不了自己的提议。
+//! - 图片、附件（`docs/editor.md` E3）：`POST /api/assets?name=<文件名>` 上传（请求体就是文件），放进上下文仓库的
+//!   `assets/`；`GET /api/assets/{名字}` 取回来，也要令牌。
 //! - 批准、改单条要写 git：放在一个专门的线程里排队做（[`Writer`]），和命令行的 `tcms accept` 排在同一个提交队列里。
 //! - `/hooks/push`：远端推送的 webhook（[`push_hook`]，配了 `TCMS_WEBHOOK_SECRET` 和远端时才有），签名对了马上同步一次。
 //!
@@ -16,7 +18,7 @@ mod writer;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
@@ -41,13 +43,19 @@ pub struct ReviewOptions {
     pub allowed_hosts: Vec<String>,
     /// 审核页里批准、改单条时 git 提交者的邮箱（名字是审核的人的名字）。空的时候是 `tcms@localhost`。
     pub author_email: String,
+    /// 编辑器里上传的图片、附件最大多少字节。0 是用默认的 [`DEFAULT_MAX_ASSET_BYTES`]。
+    pub max_asset_bytes: usize,
 }
+
+/// 上传的图片、附件默认最大 5 MB（`docs/editor.md` E3）。git 里放大文件会让仓库越来越大，大的放网盘、贴链接。
+pub const DEFAULT_MAX_ASSET_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Clone)]
 struct AppState {
     live: Arc<Live>,
     writer: Writer,
     author_email: String,
+    max_asset_bytes: usize,
 }
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -57,8 +65,9 @@ const EDITOR_JS: &str = include_str!("../assets/editor/editor.js");
 const EDITOR_LICENSES: &str = include_str!("../assets/editor/LICENSES.txt");
 
 /// 网页只从本服务取脚本、样式和数据；不许嵌进别的页面（以后 I.P. 控制台要嵌时再放开）。
+/// 图片多一个 `blob:`：正文里的图片要带令牌取（`<img>` 带不了），取回来变成 `blob:` 地址显示。外面网站的图片不显示。
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
-img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+img-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// `/review`（网页）和 `/api/...`（要审核的人的令牌）。`/` 跳到 `/review`。
 pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router {
@@ -66,10 +75,15 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         "" => tcms_git::Author::default().email,
         e => e.to_owned(),
     };
+    let max_asset_bytes = match options.max_asset_bytes {
+        0 => DEFAULT_MAX_ASSET_BYTES,
+        n => n,
+    };
     let state = AppState {
         live,
         writer,
         author_email,
+        max_asset_bytes,
     };
     let api = Router::new()
         .route("/api/me", get(api::me))
@@ -83,6 +97,12 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         .route("/api/items/{id}/edit", post(api::edit))
         .route("/api/items/{id}/promote", post(api::promote))
         .route("/api/files/{*path}", get(api::file).post(api::save_file))
+        // 上传的大小在接口里查（回 JSON 说清楚），这里只是放宽 axum 默认的 2 MB，多留一点免得卡在边上。
+        .route(
+            "/api/assets",
+            post(api::upload_asset).layer(DefaultBodyLimit::max(max_asset_bytes + 1)),
+        )
+        .route("/api/assets/{name}", get(api::asset))
         .route("/api/promotions", get(api::promotions))
         .route("/api/remote", get(api::remote))
         .route_layer(middleware::from_fn_with_state(

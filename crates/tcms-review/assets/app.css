@@ -233,3 +233,7 @@ li.ProseMirror-selectednode { outline: none; }
 }
 .table-menu button { font-size: 12px; padding: 2px 6px; border: none; background: none; border-radius: 4px; cursor: pointer; }
 .table-menu button:hover:not(:disabled) { background: var(--badge); }
+/* 图片、附件（docs/editor.md E3）：图片不超出正文的宽；外面的、取不到的写出地址。 */
+.blocks .tcms-image img { max-width: 100%; height: auto; vertical-align: bottom; border-radius: 4px; }
+.blocks .tcms-image.missing { display: inline-block; padding: 2px 6px; border: 1px dashed var(--line); border-radius: 4px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.blocks .tcms-image.ProseMirror-selectednode img, .blocks .tcms-image.ProseMirror-selectednode { outline: 2px solid var(--accent); }

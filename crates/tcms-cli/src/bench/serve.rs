@@ -11,6 +11,8 @@
 //! - `context_propose` 经过 stdio 的一次往返（检查、找相近的条目、写进 PostgreSQL；量完马上拒掉，免得撞上每个令牌 20 条的上限）；
 //! - 批准一条（排队、把索引带到 HEAD、改文件、提交、增量索引）；
 //! - 整页保存一次（编辑器用，和批准一样排队、提交、增量索引；倒过来排、改一条正文）。不设门槛，和批准一条比。
+//! - 传一个附件（编辑器里的图片，100 KB，排队、提交、索引跟上）和取一个附件（审核页 `GET /api/assets/…` 做的事：
+//!   打开仓库、找 HEAD、顺着路径读出来）。不设门槛。
 
 use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -74,7 +76,7 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     let m = result?;
 
     println!(
-        "服务的基准：{items} 条、{files} 个文件，tcms serve --stdio 子进程，context_get（预算 {budget} token）、context_search、context_read、context_changes、令牌核对、context_propose 各 {requests} 次，批准 {ACCEPTS} 次"
+        "服务的基准：{items} 条、{files} 个文件，tcms serve --stdio 子进程，context_get（预算 {budget} token）、context_search、context_read、context_changes、令牌核对、context_propose 各 {requests} 次，批准、整页保存、传附件各 {ACCEPTS} 次，取附件 {requests} 次"
     );
     println!(
         "  启动（取条目、建索引、握手）        {:>8.1} 毫秒",
@@ -99,6 +101,16 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
         "  整页保存一次      中位数 {:>6.2} 毫秒   p95 {:>6.2} 毫秒   不设门槛",
         ms(m.save_file.p50),
         ms(m.save_file.p95)
+    );
+    println!(
+        "  传一个附件        中位数 {:>6.2} 毫秒   p95 {:>6.2} 毫秒   不设门槛",
+        ms(m.add_asset.p50),
+        ms(m.add_asset.p95)
+    );
+    println!(
+        "  取一个附件        中位数 {:>6.2} 毫秒   p95 {:>6.2} 毫秒   不设门槛",
+        ms(m.read_asset.p50),
+        ms(m.read_asset.p95)
     );
     println!(
         "  加一个文件到服务里搜得到            {:>8.1} 毫秒（其中 tcms reindex {:.1} 毫秒）   门槛 {:.0} 毫秒",
@@ -166,6 +178,8 @@ struct Measured {
     propose: Percentiles,
     accept: Percentiles,
     save_file: Percentiles,
+    add_asset: Percentiles,
+    read_asset: Percentiles,
     reindex: Duration,
     swap: Duration,
     rss_served: Option<u64>,
@@ -480,6 +494,38 @@ async fn measure(
         save_file.push(t.elapsed());
     }
 
+    // 传附件：每次内容不一样（一张 100 KB 的“图”），都是一个新提交。
+    let mut add_asset = Vec::with_capacity(ACCEPTS);
+    let mut asset = String::new();
+    for round in 0..ACCEPTS {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend(std::iter::repeat_n(u8::try_from(round % 256)?, 100 * 1024));
+        let t = Instant::now();
+        let added = tcms_write::add_asset(
+            repo,
+            store,
+            &format!("图 {round}.png"),
+            &bytes,
+            5 * 1024 * 1024,
+            &by,
+        )
+        .await?;
+        add_asset.push(t.elapsed());
+        ensure!(added.commit.is_some() && added.image, "传附件的结果不对");
+        asset = added.path;
+    }
+    // 取附件：和审核页一样，每次重新打开仓库。
+    let workdir = repo.workdir().context("仓库没有工作区")?.to_owned();
+    let mut read_asset = Vec::with_capacity(requests);
+    for _ in 0..requests {
+        let t = Instant::now();
+        let r = ContextRepo::open(&workdir)?;
+        let head = r.head()?.context("仓库是空的")?;
+        let bytes = r.read_file(head, &asset)?.context("附件不在仓库里")?;
+        read_asset.push(t.elapsed());
+        ensure!(bytes.len() > 100 * 1024, "附件读得不对");
+    }
+
     client.cancel().await.context("断开 MCP")?;
     if tokio::time::timeout(Duration::from_secs(5), child.wait())
         .await
@@ -498,6 +544,8 @@ async fn measure(
         propose: percentiles(propose),
         accept: percentiles(accept),
         save_file: percentiles(save_file),
+        add_asset: percentiles(add_asset),
+        read_asset: percentiles(read_asset),
         reindex,
         swap: swaps[0],
         rss_served,

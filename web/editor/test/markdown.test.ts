@@ -24,6 +24,8 @@ const CANONICAL: Record<string, string> = {
   表格空格子: "| 一 | 二 |\n| --- | --- |\n| | 有字 |",
   只有表头: "| 一 | 二 |\n| --- | --- |",
   列表里的表格: "- 一项\n\n  | a | b |\n  | --- | --- |\n  | 1 | 2 |",
+  图片: "上面一段。\n\n![走势图](../assets/0123456789ab-走势.png)\n\n![](https://example.com/a.png \"外面的图\")",
+  行内图片和附件: "见 ![图](../assets/0123456789ab-a.png) 和[季度报告.pdf](../assets/0123456789ab-季度报告.pdf)。",
   混合: "### 口径\n\n同比按上年同月算。\n\n- [ ] 核对统计局的数\n- [x] 写进周报\n\n> 来源：国家统计局\n\n```sql\nselect 1;\n```",
 };
 
@@ -43,6 +45,7 @@ const NORMALIZED: [string, string, string][] = [
   ["多余的空行", "一段\n\n\n\n二段", "一段\n\n二段"],
   ["表格不写两边的竖线", "a | b\n--|--\n1 | 2", "| a | b |\n| --- | --- |\n| 1 | 2 |"],
   ["表格的分隔行长短", "| a | b |\n|:-----|------:|\n| 1 | 2 |", "| a | b |\n| :--- | ---: |\n| 1 | 2 |"],
+  ["链接地址里的空格", "[a](<x y.pdf>)", "[a](x%20y.pdf)"],
   ["表格少了格子", "| a | b |\n| --- | --- |\n| 1 |", "| a | b |\n| --- | --- |\n| 1 | |"],
 ];
 
@@ -87,13 +90,14 @@ test("空正文是一个空段落，写回是空的", () => {
   assert.equal(toMarkdown(doc), "");
 });
 
-test("图片、HTML 认得出来，不让编辑；表格能编辑", () => {
+test("HTML 认得出来，不让编辑；表格、图片能编辑", () => {
   assert.deepEqual(unsupported("| a | b |\n| --- | --- |\n| 1 | 2 |"), []);
-  assert.deepEqual(unsupported("看图 ![图](a.png)"), ["图片"]);
+  assert.deepEqual(unsupported("看图 ![图](a.png)"), []);
   assert.deepEqual(unsupported("<div>块</div>"), ["HTML"]);
-  assert.deepEqual(unsupported("行内<b>粗</b>和![图](a.png)"), ["HTML", "图片"]);
+  assert.deepEqual(unsupported("行内<b>粗</b>和![图](a.png)"), ["HTML"]);
   assert.deepEqual(unsupported("普通的正文，**粗体**"), []);
   // 代码块里的不算。
   assert.deepEqual(unsupported("```\n<div>| a |</div>\n```"), []);
-  assert.throws(() => toDoc("| a |\n| --- |\n| ![图](a.png) |"), UnsupportedError);
+  assert.throws(() => toDoc("| a |\n| --- |\n| <b>x</b> |"), UnsupportedError);
+  assert.equal(normalize("| a |\n| --- |\n| ![图](a.png) |"), "| a |\n| --- |\n| ![图](a.png) |");
 });

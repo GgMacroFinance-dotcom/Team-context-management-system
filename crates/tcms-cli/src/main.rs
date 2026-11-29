@@ -226,6 +226,9 @@ enum Command {
         /// 环境变量 TCMS_WEBHOOK_SECRET 配了时，远端的推送通知（POST /hooks/push）来了马上同步。
         #[arg(long, env = "TCMS_SYNC_SECS", default_value_t = 60)]
         sync_secs: u64,
+        /// 编辑器里上传的图片、附件最大几 MB（放进上下文仓库的 assets/，一个文件一个提交）。
+        #[arg(long, env = "TCMS_MAX_ASSET_MB", default_value_t = 5, value_parser = clap::value_parser!(u64).range(1..=100))]
+        max_asset_mb: u64,
     },
     /// 性能基准。
     Bench {
@@ -474,6 +477,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             listen,
             allowed_hosts,
             sync_secs,
+            max_asset_mb,
         } => {
             let store = connect(&cli.schema).await?;
             serve::run(
@@ -485,6 +489,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     repo: cli.repo.clone(),
                     remote,
                     sync_every: std::time::Duration::from_secs(sync_secs),
+                    max_asset_bytes: usize::try_from(max_asset_mb * 1024 * 1024)?,
                     webhook_secret: std::env::var("TCMS_WEBHOOK_SECRET")
                         .ok()
                         .map(|s| s.trim().to_owned())
