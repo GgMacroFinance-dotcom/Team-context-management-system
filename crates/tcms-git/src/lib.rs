@@ -122,6 +122,23 @@ impl ContextRepo {
         Ok(out)
     }
 
+    /// 某个提交里的一个文件（路径用 `/` 分隔）。没有、或者不是普通文件时是 `None`。
+    /// 只顺着路径找这一个，不像 [`ContextRepo::files`] 那样把整棵树走一遍。
+    pub fn read_file(&self, commit: ObjectId, path: &str) -> Result<Option<Vec<u8>>> {
+        let commit = self
+            .repo
+            .find_commit(commit)
+            .map_err(|_| Error::MissingCommit(commit))?;
+        let tree = commit.tree()?;
+        let Some(entry) = tree.lookup_entry(path.split('/').map(str::as_bytes))? else {
+            return Ok(None);
+        };
+        if !entry.mode().is_blob() {
+            return Ok(None);
+        }
+        Ok(Some(self.read_blob(entry.object_id())?))
+    }
+
     pub fn read_blob(&self, id: ObjectId) -> Result<Vec<u8>> {
         Ok(self.repo.find_blob(id)?.data.clone())
     }

@@ -1,9 +1,9 @@
 // 粘贴和复制（docs/editor.md E1）。
 //
-// - 粘贴纯文本：当作 Markdown 读（正文本来就是 Markdown），读出来的块和样式放进去，表格也是。有图片、HTML 这些
+// - 粘贴纯文本：当作 Markdown 读（正文本来就是 Markdown），读出来的块和样式放进去，表格也是。有 HTML 这些
 //   还表示不了的写法时，照纯文本一行一段放进去，不丢字。Shift 粘贴（只要纯文本）也是一行一段。
 // - 粘贴网页（剪贴板里有 HTML）：照 schema 认块和样式，另外一级、二级标题降成三级，GitHub 那样带勾选框的列表项
-//   认成待办，`<pre><code class="language-x">` 认出代码的语言，表格照 schema 认（格子里只留字）。图片放不进来。
+//   认成待办，`<pre><code class="language-x">` 认出代码的语言，表格照 schema 认（格子里只留字）。图片只认网址（`data:` 的不要）；剪贴板里是图片文件、附件时上传（assets.ts）。
 // - 从代码编辑器（VS Code 等）复制的 Markdown：剪贴板里的 HTML 只是上了颜色的纯文本，这时用纯文本当 Markdown 读。
 // - 复制出去：纯文本是规范写法的 Markdown，贴到别的地方还是这个样子。
 

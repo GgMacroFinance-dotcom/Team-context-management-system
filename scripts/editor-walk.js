@@ -201,7 +201,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   await page.keyboard.press('Enter');
   await page.keyboard.type('/');
   await page.waitForSelector('.slash-menu:not([hidden]) .slash-item');
-  check(await page.locator('.slash-menu .slash-item').count() === 12, '行首打 / 弹出斜杠菜单');
+  check(await page.locator('.slash-menu .slash-item').count() === 14, '行首打 / 弹出斜杠菜单（编辑时有图片、附件，共 14 种）');
   await page.keyboard.type('db');
   check(await page.locator('.slash-menu .slash-item').count() === 1, '接着打字筛选');
   await shot('04-slash');

@@ -3,10 +3,11 @@
 use std::collections::HashSet;
 
 use axum::Json;
-use axum::extract::rejection::JsonRejection;
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, JsonRejection};
 use axum::extract::{Extension, Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use http::StatusCode;
+use http::{HeaderValue, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tcms_core::{Kind, Scope, Teams, utc_today};
@@ -764,6 +765,120 @@ pub(crate) async fn save_file(
         .map(Json)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct AssetQuery {
+    /// 原来的文件名（服务端整理过再用，见 `tcms_write::safe_name`）。
+    name: String,
+}
+
+/// 上传一个图片或附件（`docs/editor.md` E3）：请求体就是文件，放进上下文仓库的 `assets/`，一个提交，提交者是审核的人。
+/// 回 `{path, name, bytes, image, commit}`；一样的文件已经有了时 `commit` 是空的。
+pub(crate) async fn upload_asset(
+    State(state): State<AppState>,
+    Extension(who): Extension<Reviewer>,
+    Query(q): Query<AssetQuery>,
+    payload: Result<Bytes, BytesRejection>,
+) -> ApiResult {
+    let max = state.max_asset_bytes;
+    let too_large = || {
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            format!(
+                "文件太大，上限是 {} MB（tcms serve --max-asset-mb）；大文件放网盘、贴链接",
+                max / (1024 * 1024)
+            ),
+        )
+    };
+    let bytes = match payload {
+        Ok(b) => b,
+        Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return Err(too_large()),
+        Err(e) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                format!("读不了上传的文件：{e}"),
+            ));
+        }
+    };
+    if bytes.len() > max {
+        return Err(too_large());
+    }
+    let author = author_for(&state, &who);
+    state
+        .writer
+        .add_asset(q.name, bytes.to_vec(), max, who.actor(), author)
+        .await
+        .map(Json)
+}
+
+/// 取一个图片或附件（上下文仓库 HEAD 里的 `assets/<名字>`）。图片照类型回，网页里显示；别的都当下载。
+/// 名字里有内容的哈希，同一个名字内容不变，浏览器可以一直缓存。
+pub(crate) async fn asset(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+    let path = format!("{}/{name}", tcms_write::ASSET_DIR);
+    if !tcms_write::is_asset_path(&path) {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            format!("不是附件的路径：{path}"),
+        )
+        .into_response();
+    }
+    let read = || -> Result<Option<Vec<u8>>, String> {
+        let repo = ContextRepo::open(state.writer.repo()).map_err(|e| e.to_string())?;
+        let Some(head) = repo.head().map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        repo.read_file(head, &path).map_err(|e| e.to_string())
+    };
+    let bytes = match read() {
+        Ok(Some(b)) => b,
+        Ok(None) => return not_found("个附件", &path).into_response(),
+        Err(e) => {
+            eprintln!("读 {path} 出错：{e}");
+            return ApiError::internal(format!("读附件出错：{e}")).into_response();
+        }
+    };
+    let mut r = bytes.into_response();
+    let h = r.headers_mut();
+    match tcms_write::image_type(&path) {
+        Some(mime) => {
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+        }
+        None => {
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            let file = name.split_once('-').map_or(name.as_str(), |(_, n)| n);
+            if let Ok(v) = HeaderValue::from_str(&format!(
+                "attachment; filename*=UTF-8''{}",
+                pct_encode(file)
+            )) {
+                h.insert(header::CONTENT_DISPOSITION, v);
+            }
+        }
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    r
+}
+
+/// RFC 5987 的百分号编码（`filename*=`）。
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn check_file_path(path: &str) -> Result<(), ApiError> {
     if tcms_core::scope_of_path(path).is_none()
         || path
@@ -784,15 +899,9 @@ fn read_file(state: &AppState, commit: &str, path: &str) -> Result<Option<String
     let read = || -> Result<Option<String>, String> {
         let repo = ContextRepo::open(state.writer.repo()).map_err(|e| e.to_string())?;
         let id = tcms_git::ObjectId::from_hex(commit.as_bytes()).map_err(|e| e.to_string())?;
-        let Some(blob) = repo
-            .files(id)
-            .map_err(|e| e.to_string())?
-            .get(path)
-            .copied()
-        else {
+        let Some(bytes) = repo.read_file(id, path).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        let bytes = repo.read_blob(blob).map_err(|e| e.to_string())?;
         String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| format!("{path} 不是 UTF-8"))

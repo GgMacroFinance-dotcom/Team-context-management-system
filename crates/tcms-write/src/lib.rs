@@ -9,11 +9,13 @@
 //! - [`proposal_diff`]：给审核的人看批准以后差在哪里。
 //! - [`edit_item`]：人在审核页里改单条的纯文本，和批准排在同一个提交队列里。
 //! - [`save_file`]：人在编辑器里整页保存一个文件（加条目、归档、排顺序、改几条），也排在这个队里。
+//! - [`add_asset`]：人在编辑器里上传图片、附件，放进上下文仓库的 `assets/`，一个文件一个提交，也排在这个队里。
 //! - [`sync`]：和上下文仓库的远端同步（拉、索引、推）。批准和改单条配了远端时也会先拉、后推。
 //!   拉下来的新条目没有 id 时补上（[`assign_since`]）。
 //! - [`assign_all`]：`tcms assign-ids`，给整个仓库里没有 id 的条目补 id。
 
 mod accept;
+mod asset;
 mod candidates;
 mod conflicts;
 mod edit_item;
@@ -25,6 +27,9 @@ mod save_file;
 mod sync;
 
 pub use accept::{AcceptOptions, Accepted, WriteError, accept, default_path, reject};
+pub use asset::{
+    ASSET_DIR, AssetAdded, add_asset, asset_path, image_type, is_asset_path, safe_name,
+};
 pub use candidates::{
     CandidateItem, MIN_USE_DAYS, MIN_USES, PromotionCandidate, USE_WINDOW_DAYS, UsedCandidate,
     promotion_candidates, used_candidates,

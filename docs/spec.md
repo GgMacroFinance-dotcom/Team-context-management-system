@@ -182,7 +182,7 @@ agent 交三样：我是谁（团队、岗位）、这次在做什么（任务�
 
 ### 6.2 命令行
 
-`tcms import <dir>`、`tcms reindex`、`tcms get ...`（和 `context_get` 一样，调试用）、`tcms search ...`（和 `context_search` 一样）、`tcms proposals [<id>] [--status open|accepted|rejected|all]`（列表；写 id 时看一条：理由、证据、相近的条目、批准以后的差异）、`tcms accept <id> [--title] [--body-file] [--file] [--over N] [--note]`、`tcms reject <id> [--note]`、`tcms promote <id> [--to team:<团队>|org] --reason ...`（晋升，做成一条提议，见第 5 节）、`tcms suggest-promotions [--json]`（系统找的晋升候选：几个范围都写了的相近条目、用得多的条目，见第 5 节；`--json` 输出 `{"similar": [...], "used": [...]}`）、`tcms review-due [--within N]`（复核日期到了的生效条目，往后 N 天到期的也可以列）、`tcms token add|list|revoke`（给 agent 发令牌，`--reviewer` 发给审核的人；明文只显示一次）、`tcms serve [--stdio] [--sync-secs N]`、`tcms sync`（和远端同步一次，见 6.5）、`tcms bench`。
+`tcms import <dir>`、`tcms reindex`、`tcms get ...`（和 `context_get` 一样，调试用）、`tcms search ...`（和 `context_search` 一样）、`tcms proposals [<id>] [--status open|accepted|rejected|all]`（列表；写 id 时看一条：理由、证据、相近的条目、批准以后的差异）、`tcms accept <id> [--title] [--body-file] [--file] [--over N] [--note]`、`tcms reject <id> [--note]`、`tcms promote <id> [--to team:<团队>|org] --reason ...`（晋升，做成一条提议，见第 5 节）、`tcms suggest-promotions [--json]`（系统找的晋升候选：几个范围都写了的相近条目、用得多的条目，见第 5 节；`--json` 输出 `{"similar": [...], "used": [...]}`）、`tcms review-due [--within N]`（复核日期到了的生效条目，往后 N 天到期的也可以列）、`tcms token add|list|revoke`（给 agent 发令牌，`--reviewer` 发给审核的人；明文只显示一次）、`tcms serve [--stdio] [--sync-secs N] [--max-asset-mb N]`（`--max-asset-mb` 是编辑器里上传图片、附件的大小上限，默认 5）、`tcms sync`（和远端同步一次，见 6.5）、`tcms bench`。
 
 ### 6.3 Markdown 和导入
 

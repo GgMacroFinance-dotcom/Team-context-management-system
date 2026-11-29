@@ -31,6 +31,8 @@ pub struct ServeArgs {
     pub sync_every: Duration,
     /// 远端推送的 webhook 的密钥（环境变量 `TCMS_WEBHOOK_SECRET`）。
     pub webhook_secret: Option<String>,
+    /// 编辑器里上传的图片、附件最大多少字节。
+    pub max_asset_bytes: usize,
 }
 
 pub async fn run(store: Store, args: ServeArgs) -> Result<()> {
@@ -150,6 +152,7 @@ async fn http(live: Arc<Live>, args: ServeArgs) -> Result<()> {
         ReviewOptions {
             allowed_hosts: args.allowed_hosts.clone(),
             author_email: std::env::var("TCMS_GIT_EMAIL").unwrap_or_default(),
+            max_asset_bytes: args.max_asset_bytes,
         },
     ));
     let app = match hook {

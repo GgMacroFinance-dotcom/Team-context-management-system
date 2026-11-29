@@ -10,6 +10,7 @@ import type { Command, EditorState, Transaction } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 import { wrapInList } from "prosemirror-schema-list";
 
+import { assetsOf, chooseAndUpload } from "./assets.ts";
 import { listItemAt } from "./commands.ts";
 import { insertTable } from "./table.ts";
 import { schema } from "./schema.ts";
@@ -22,7 +23,12 @@ export interface SlashItem {
   /** 筛选用的词：英文、记号、拼音首字母。中文名本身也能筛。 */
   keys: string[];
   command: Command;
+  /** 什么时候列出来。不写就总是列。 */
+  when?: (state: EditorState) => boolean;
 }
+
+/** 能上传时（编辑时，审核页给了上传）才列出图片、附件。 */
+const canUpload = (state: EditorState) => !!assetsOf(state)?.upload;
 
 /** 变成待办：在列表项里就把这一项改成待办，不在就先包成无序列表。 */
 const makeTask: Command = (state, dispatch) => {
@@ -70,13 +76,16 @@ export const SLASH_ITEMS: SlashItem[] = [
   { id: "code", label: "代码块", keys: ["code", "```", "dmk", "dm"], command: setBlockType(nodes.code_block) },
   { id: "hr", label: "分隔线", keys: ["hr", "---", "divider", "fgx"], command: insertRule },
   { id: "table", label: "表格", keys: ["table", "bg", "|"], command: insertTable },
+  { id: "image", label: "图片", keys: ["image", "img", "tp", "picture"], command: chooseAndUpload(true), when: canUpload },
+  { id: "file", label: "附件", keys: ["file", "attach", "fj", "wj"], command: chooseAndUpload(false), when: canUpload },
 ];
 
-/** 按打的字筛选。空的时候全列出来。 */
-export function filterSlash(query: string): SlashItem[] {
+/** 按打的字筛选。空的时候全列出来。给了 `state` 时去掉这时用不了的（`when`）。 */
+export function filterSlash(query: string, state?: EditorState): SlashItem[] {
   const q = query.trim().toLowerCase();
-  if (!q) return SLASH_ITEMS;
-  return SLASH_ITEMS.filter((it) => it.label.includes(q) || it.keys.some((k) => k.toLowerCase().startsWith(q)));
+  const items = state ? SLASH_ITEMS.filter((it) => !it.when || it.when(state)) : SLASH_ITEMS;
+  if (!q) return items;
+  return items.filter((it) => it.label.includes(q) || it.keys.some((k) => k.toLowerCase().startsWith(q)));
 }
 
 export interface SlashState {
@@ -118,11 +127,12 @@ export function slashState(state: EditorState): SlashState {
 export function pickSlash(view: Pick<EditorView, "state" | "dispatch">, index?: number): boolean {
   const st = slashState(view.state);
   if (!st.active) return false;
-  const items = filterSlash(st.query);
+  const items = filterSlash(st.query, view.state);
   const item = items[index ?? st.index];
   if (!item) return false;
   view.dispatch(view.state.tr.delete(st.from, view.state.selection.head).setMeta(slashKey, { close: true }));
-  item.command(view.state, (tr) => view.dispatch(tr));
+  // 图片、附件要用 view 弹出挑文件的框。
+  item.command(view.state, (tr) => view.dispatch(tr), view as EditorView);
   return true;
 }
 
@@ -142,8 +152,8 @@ export function slashPlugin(): Plugin<SlashState> {
         if (!prev.active) return prev;
         const from = tr.mapping.map(prev.from);
         const query = queryOf(state, from);
-        if (query === null || !filterSlash(query).length) return CLOSED;
-        const count = filterSlash(query).length;
+        const count = query === null ? 0 : filterSlash(query, state).length;
+        if (query === null || !count) return CLOSED;
         const index = meta && "index" in meta ? (meta.index + count) % count : query === prev.query ? prev.index : 0;
         return { active: true, from, query, index };
       },
@@ -206,7 +216,7 @@ class SlashMenu {
       this.shown = "";
       return;
     }
-    const items = filterSlash(st.query);
+    const items = filterSlash(st.query, this.view.state);
     const key = `${st.query}\u0000${st.index}`;
     if (key !== this.shown) {
       this.shown = key;

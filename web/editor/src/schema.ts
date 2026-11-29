@@ -4,7 +4,9 @@
 // 待办是列表项上的 `checked`：null 是普通列表项，true、false 是勾了、没勾的待办。
 // 表格（E3）：GFM 的表格，第一行是表头，每一格是一段行内的字（不能有块），每一列可以靠左、居中、靠右。
 // 对齐写在格子的 `align` 上（表头那一格的为准），显示用 `data-align` 属性加 CSS：审核页的 CSP 不许 `style` 属性。
-// 图片到 E3 的后一个 PR 才做；正文里有图片、HTML 时，编辑器把这一条当只读（见 markdown.ts 的 unsupported）。
+// 图片（E3）：Markdown 的 `![说明](地址)`，行内的块。上传的图片和附件放在上下文仓库的 `assets/` 下面，正文里写
+// 相对这个文件的路径（见 assets.ts）。网页里粘进来的图片只认网址，`data:`、`blob:` 的不要（会把整张图写进正文）。
+// 正文里有 HTML 时，编辑器把这一条当只读（见 markdown.ts 的 unsupported）。
 
 import { Schema } from "prosemirror-model";
 import { tableNodes } from "prosemirror-tables";
@@ -119,6 +121,24 @@ export const schema = new Schema({
     table_cell: table.table_cell,
 
     text: { group: "inline" },
+
+    image: {
+      inline: true,
+      attrs: { src: {}, alt: { default: null }, title: { default: null } },
+      group: "inline",
+      draggable: true,
+      parseDOM: [
+        {
+          tag: "img[src]",
+          getAttrs: (dom) => {
+            const src = (dom as HTMLElement).getAttribute("src") ?? "";
+            if (/^(?:data|blob):/i.test(src)) return false;
+            return { src, alt: (dom as HTMLElement).getAttribute("alt"), title: (dom as HTMLElement).getAttribute("title") };
+          },
+        },
+      ],
+      toDOM: (node) => ["img", { src: node.attrs.src, alt: node.attrs.alt, title: node.attrs.title }],
+    },
 
     hard_break: {
       inline: true,

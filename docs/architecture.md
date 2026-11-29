@@ -59,7 +59,8 @@ context/                    ← 一个普通的 git 仓库
 │   └── 风格指南.md
 ├── team-research/          ← 团队
 ├── role-macro/             ← 岗位
-└── project-q4-report/      ← 项目
+├── project-q4-report/      ← 项目
+└── assets/                 ← 编辑器里上传的图片、附件（不是范围，不进索引，第 3 节）
 ```
 
 - 第一层目录就是范围：`org`、`team-<名字>`、`role-<名字>`、`project-<名字>`。
@@ -140,6 +141,18 @@ File: role-macro/口径.md
 Edited-by: 王审核（tok_01JDX4...）
 ```
 
+**人在编辑器里传图片、附件**（`crates/tcms-write/src/asset.rs`，`docs/editor.md` E3）：`POST /api/assets?name=<文件名>`，请求体就是文件。放进上下文仓库根目录的 `assets/`，名字是内容 SHA-256 的前 12 位加整理过的原名（字母、中文、数字、`.`、`-`、`_` 留着，别的换成 `-`，最多 80 个字），比如 `assets/3f2a9c01b7de-季度报告.pdf`，放进 Markdown 链接不用转义。同样的内容、同样的名字已经有了就不提交，直接回那个路径。大小上限默认 5 MB（`tcms serve --max-asset-mb`，环境变量 `TCMS_MAX_ASSET_MB`，1 到 100），超了回 413；空文件不要。扩展名是 png、jpg、jpeg、gif、webp 的要真是这种图片（看开头几个字节），不然回 400；别的文件（包括 svg）都算附件。和改单条排同一个队：配了远端时先拉，提交，索引跟到新提交（条目没变），推。记审计 `asset.add`（目标是路径）。提交信息：
+
+```text
+人传附件：季度报告.pdf
+
+Asset: assets/3f2a9c01b7de-季度报告.pdf
+Bytes: 182044
+Uploaded-by: 王审核（tok_01JDX4...）
+```
+
+上传只是把文件放进仓库，正文里引用它要等人保存那一条（正文里写相对条目文件的路径，`../assets/…`，在 GitHub 上看 Markdown 也找得到）。没人引用的附件不会自动删。`GET /api/assets/{名字}` 从 HEAD 里顺着路径读出来（`ContextRepo::read_file`，不走整棵树），也要审核的人的令牌：图片照类型回，别的回 `application/octet-stream` 加 `Content-Disposition: attachment`（名字去掉哈希）；名字里有内容的哈希，同一个名字内容不变，`Cache-Control: private, max-age=31536000, immutable`。只认 `assets/` 下面一层的名字，`..`、点开头的不认。`assets/` 不是范围，索引器、检索、MCP 都不读这里；agent 看到的正文里只有链接。
+
 索引到新提交时都发变更通知，没有变更（只挪了位置）也发；服务看变更序号和索引到的提交，有一样变了就重建，这样 `files/{path}` 读的总是最新的提交。
 
 **人直接改**：在服务器上改、或者推到远端。推到远端的，服务定时、或者收到远端的推送通知（webhook）时拉下来（下面“远端”），新标题补上 id，重建改动部分的索引；在服务器上直接改的，提交以后运行 `tcms reindex` 或重启服务。本地文件监听（notify）还没做。
@@ -198,7 +211,7 @@ Edited-by: 王审核（tok_01JDX4...）
   | `tokens` | 令牌 id（`tok_` 加 ULID）、种类（`agent` 或 `reviewer`）、名字、令牌的 SHA-256、岗位（只有 `agent` 有，约束保证）、团队、能声明的项目（`*` 是任何项目）、发的时间、过期时间、吊销时间。两种令牌互不通用：核对 MCP 的令牌只认 `agent`，审核页只认 `reviewer` |
   | `item_uses` | 条目被 agent 用了几次：条目 id、日期（UTC）、岗位、次数，一天一个岗位一行（2026-11-24，迁移 `0006_item_uses.sql`）。找用得多的晋升候选用（第 3 节），只留 90 天 |
   | `affine_*`（已删） | 和 AFFiNE 同步用的五张表（迁移 `0007` 到 `0009`，2026-11-24 到 11-26），2026-11-28 不再接 AFFiNE，迁移 `0010_drop_affine.sql` 删掉。前三个迁移留着，已经跑过的库按顺序接着跑 |
-  | `audit` | 谁在什么时候做了什么（提议、批准、拒绝、令牌增删）。第 3 步记发令牌和吊销，第 4 步加提议、接受、拒绝，第 5 步加人在审核页改单条（`item.edit`），编辑器加整页保存（`file.edit`）。和 AFFiNE 同步时记过的 `affine.*`（2026-11-24 到 11-28）留在已有的库里，不再新记 |
+  | `audit` | 谁在什么时候做了什么（提议、批准、拒绝、令牌增删）。第 3 步记发令牌和吊销，第 4 步加提议、接受、拒绝，第 5 步加人在审核页改单条（`item.edit`），编辑器加整页保存（`file.edit`）、传附件（`asset.add`）。和 AFFiNE 同步时记过的 `affine.*`（2026-11-24 到 11-28）留在已有的库里，不再新记 |
 
 - **行级安全**（2026-11-24 做了，迁移 `0005_row_security.sql`）：agent 经 MCP 查数据库的读（`context_read` 读现在这一版和旧版本，`context_changes` 查变更）都在一个只读、可重复读的事务里，开头用 `set_config(..., true)` 写上令牌能看的范围：`tcms.scopes` 是数组写法（比如 `{org,team:research,role:macro,project:q4}`），`tcms.all_projects` 是 `on` 或 `off`（令牌的项目是 `*` 时为 `on`）。只在这个事务里有效，连接放回池子以后不带到下一次。`items`、`item_versions`（按快照里那个版本当时的范围）、`changes` 上各有一条策略 `reach`，调函数 `visible_scope(scope)`：写了 `tcms.scopes` 就只放行这些范围（空数组什么都看不到），没写就不拦。没写的是服务自己的读写：建索引、取条目建检索索引、审核页、命令行，这些要看全部。
   - 是兜底：服务本身照样过滤。`context_changes` 的 SQL 里带范围条件；`context_read` 在 Rust 里再查一遍现在这一版和要的那个版本的范围，两个都要看得到（现在看不到的条目，旧版本当时看得到也不给）。`context_changes` 的 cursor 在写上范围之前取，是全部变更里最大的序号，和账号受不受行级安全管无关；变更带的标题是条目现在的标题，条目现在的范围看不到时不带。
@@ -233,9 +246,9 @@ Edited-by: 王审核（tok_01JDX4...）
   - 工具出错（参数不对、`role` 和令牌不一致等）回 `isError` 和一句话，协议层的错只用于令牌不认、工具名不认识。
 - 审核页（`crates/tcms-review`，第 5 步）：和 `/mcp` 在同一个 axum 服务里（`--stdio` 时没有）。
   - `/review` 是一个静态页面，`app.js`、`app.css` 编进二进制（`include_str!`），不用构建前端，不加载外部资源；`/` 跳到 `/review`。
-  - 页面调 `/api/*` 的 JSON 接口（`api.rs`）：`me`、`proposals`、`proposals/{id}`（含差异、相近的条目现在的正文、默认写进的文件）、`proposals/{id}/accept`、`proposals/{id}/reject`、`due`、`items`、`items/{id}`、`items/{id}/edit`、`items/{id}/promote`（晋升，做成一条提议）、`promotions`（系统找的晋升候选：`candidates` 是相近的，最多 50 组；`used` 是用得多的，最多 50 条，带 `uses`、`days`、`roles`；哪一条已经有晋升提议在等审核时带上提议 id；还带 `use_window_days`、`min_uses`、`min_use_days` 这几个门槛）、`remote`（和远端同步的情况，下面）、`files/{path}`（整个条目文件，给编辑器用：索引到的那个提交里的原文、文件开头的默认值、每条的 id、版本号、属性、正文和所在的行，见 `docs/editor.md` 第 4 节；`POST` 是整页保存，见上面）。`items/{id}` 带上 `promote_to`（这一条能提到哪些范围），`proposals/{id}` 带上 `promotion`（换了范围的取代：从哪里到哪里）。每个请求带 `Authorization: Bearer <审核的人的令牌>`，每次都查库核对（吊销马上生效）。I.P. 控制台以后也可以调这些接口。
+  - 页面调 `/api/*` 的 JSON 接口（`api.rs`）：`me`、`proposals`、`proposals/{id}`（含差异、相近的条目现在的正文、默认写进的文件）、`proposals/{id}/accept`、`proposals/{id}/reject`、`due`、`items`、`items/{id}`、`items/{id}/edit`、`items/{id}/promote`（晋升，做成一条提议）、`promotions`（系统找的晋升候选：`candidates` 是相近的，最多 50 组；`used` 是用得多的，最多 50 条，带 `uses`、`days`、`roles`；哪一条已经有晋升提议在等审核时带上提议 id；还带 `use_window_days`、`min_uses`、`min_use_days` 这几个门槛）、`remote`（和远端同步的情况，下面）、`files/{path}`（整个条目文件，给编辑器用：索引到的那个提交里的原文、文件开头的默认值、每条的 id、版本号、属性、正文和所在的行，见 `docs/editor.md` 第 4 节；`POST` 是整页保存，见上面）、`assets`（`POST` 传图片、附件，`GET assets/{名字}` 取回来，见上面）。`items/{id}` 带上 `promote_to`（这一条能提到哪些范围），`proposals/{id}` 带上 `promotion`（换了范围的取代：从哪里到哪里）。每个请求带 `Authorization: Bearer <审核的人的令牌>`，每次都查库核对（吊销马上生效）。I.P. 控制台以后也可以调这些接口。
   - 令牌存在浏览器的 sessionStorage 里（关掉标签页就没了），每次请求放在请求头里，不用 cookie，所以没有跨站请求伪造的问题。页面只用 `textContent` 和建元素写内容，不拼 HTML。
-  - 响应头：`Content-Security-Policy`（`default-src 'none'`，脚本、样式、请求只许同源，`frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。和 `/mcp` 一样只接受 `Host` 是本机或 `--allowed-host` 写了的请求。
+  - 响应头：`Content-Security-Policy`（`default-src 'none'`，脚本、样式、请求只许同源，图片只许同源和 `blob:`（正文里的图片带令牌取回来、变成 `blob:` 地址显示，`<img>` 自己带不了令牌；外面网站的图片不显示），`frame-ancestors 'none'`）、`X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。和 `/mcp` 一样只接受 `Host` 是本机或 `--allowed-host` 写了的请求。
   - 出错时回 `{"error": 一句话, "code": ..., "current": 现在的版本号（版本落后时）}`：没找到 404，不是待审核、版本落后、目标没了、仓库正忙（HEAD 变了或工作区不干净）409，参数不对 400。
   - 和远端同步的情况：写入线程每次和远端打交道（定时同步、推送后同步、批准、改单条）以后，把结果记在内存里（`RemoteStatus`：远端、同步间隔、配没配推送通知、最近一次收到推送通知的时间、最近一次的时间和拉推结果、最近一次没出错的时间、合并不了时的说明；服务重启以后从头记）。`GET /api/remote` 返回它和服务器现在的时间（`now_ms`，网页拿它算“几分钟前”，不受浏览器时钟的影响）。页面登录以后、每 30 秒、每次批准或保存以后取一次，在顶上显示一行；没配远端时不显示。合并不了的说明从批准、改单条回的错误或同步结果里取，下次拉成功了就清掉。
   - 提交者是审核的人的名字，邮箱从 `TCMS_GIT_EMAIL` 读（没设时 `tcms@localhost`）；上下文仓库从 `--repo` 或 `TCMS_REPO` 读，打不开时启动时提醒，页面能看，写会失败。
@@ -244,7 +257,7 @@ Edited-by: 王审核（tok_01JDX4...）
 **在智能岗位服务器上**
 
 - 一个 PostgreSQL（和 I.P. 共用，见第 5 节），`tcms` 作为 systemd 服务，上下文仓库在 `/var/lib/tcms/context`，可以配一个客户自己的远端（GitHub、Gitea 等）。
-- 服务配置 `tcms.yaml`：`database_url`、上下文仓库路径、远端、监听地址、预算默认值。密钥只从环境变量读。现在还没有这个文件，用命令行参数和环境变量（`TCMS_DATABASE_URL`、`TCMS_SCHEMA`、`TCMS_REPO`、`TCMS_LISTEN`、`TCMS_ALLOWED_HOSTS`、`TCMS_TOKEN`、`TCMS_GIT_EMAIL`，远端的 `TCMS_REMOTE`、`TCMS_REMOTE_BRANCH`、`TCMS_GIT_TOKEN`、`TCMS_GIT_USERNAME`、`TCMS_SYNC_SECS`、`TCMS_WEBHOOK_SECRET`）。
+- 服务配置 `tcms.yaml`：`database_url`、上下文仓库路径、远端、监听地址、预算默认值。密钥只从环境变量读。现在还没有这个文件，用命令行参数和环境变量（`TCMS_DATABASE_URL`、`TCMS_SCHEMA`、`TCMS_REPO`、`TCMS_LISTEN`、`TCMS_ALLOWED_HOSTS`、`TCMS_TOKEN`、`TCMS_GIT_EMAIL`、`TCMS_MAX_ASSET_MB`，远端的 `TCMS_REMOTE`、`TCMS_REMOTE_BRANCH`、`TCMS_GIT_TOKEN`、`TCMS_GIT_USERNAME`、`TCMS_SYNC_SECS`、`TCMS_WEBHOOK_SECRET`）。
 
 **客户自己改造部署**
 
@@ -307,6 +320,8 @@ Edited-by: 王审核（tok_01JDX4...）
 | 核对一次令牌（查 PostgreSQL） | p95 < 5 毫秒 | 中位数 0.13 毫秒，p95 0.17 毫秒 |
 | `context_propose` 经过 stdio 一次往返（检查、找矛盾、写进 PostgreSQL） | p95 < 15 毫秒 | 中位数 1.4 毫秒，p95 2.1 毫秒 |
 | 批准一条（排队、索引带到 HEAD、改文件、提交、增量索引；1 万条） | p95 < 250 毫秒 | 中位数 30 毫秒，p95 35 毫秒 |
+| 传一个附件（100 KB 的图，排队、提交、索引跟上；1 万条，编辑器用） | 不设 | 中位数 44 毫秒，p95 51 毫秒（2026-11-29，同一次批准一条 41、47 毫秒） |
+| 取一个附件（打开仓库、找 HEAD、顺着路径读出来，审核页 `GET /api/assets/…` 做的事） | 不设 | 中位数 0.17 毫秒，p95 0.25 毫秒（2026-11-29） |
 | 服务启动（取条目、建索引、握手） | 不设 | 约 0.3 秒 |
 | 加一个文件、`tcms reindex`，到服务里搜得到（整份重建） | < 2 秒 | 约 0.3 到 0.4 秒（其中 reindex 约 25 毫秒） |
 | 服务处理过请求以后的物理内存（1 万条，刚处理完） | 不设 | 约 74 到 77 MB（jemalloc 还没把放掉的内存还给系统；原来用 glibc 时约 55 到 63 MB） |

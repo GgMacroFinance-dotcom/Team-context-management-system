@@ -543,6 +543,50 @@
     return editorLib;
   }
 
+  // 图片、附件（docs/editor.md E3）：放在上下文仓库的 assets/ 下面，带令牌取回来、传上去（<img> 带不了令牌，
+  // 编辑器把取回来的变成 blob: 地址显示）。`status` 是写上传进度和出错的地方，不给时只能看不能传。
+  const assetUrl = (path) => `/api/assets/${enc(path.replace(/^assets\//, ""))}`;
+  async function fetchAsset(path) {
+    const r = await fetch(assetUrl(path), { headers: { Authorization: `Bearer ${token() || ""}` } });
+    if (!r.ok) throw new Error(`取不到 ${path}（${r.status}）`);
+    return r.blob();
+  }
+  function assetsFor(file, status) {
+    const upload = async (f) => {
+      const note = (cls, text) => status.replaceChildren(h("div", { class: `note ${cls}`, role: cls === "err" ? "alert" : "status" }, text));
+      status.replaceChildren(h("p", { class: "muted" }, `正在上传「${f.name}」…`));
+      let r;
+      try {
+        r = await fetch(`/api/assets?name=${enc(f.name)}`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token() || ""}`, "Content-Type": f.type || "application/octet-stream" },
+          body: f,
+        });
+      } catch {
+        note("err", `「${f.name}」没传上：连不上服务`);
+        throw new Error("连不上服务");
+      }
+      let data = null;
+      try { data = await r.json(); } catch { /* 不是 JSON */ }
+      setTimeout(refreshRemote, 0);
+      if (r.status === 401) {
+        setToken(null);
+        me = null;
+        showLogin((data && data.error) || "要重新登录");
+        throw new Error("要重新登录");
+      }
+      if (!r.ok) {
+        note("err", `「${f.name}」没传上：${(data && data.error) || `请求失败（${r.status}）`}`);
+        throw new Error("没传上");
+      }
+      note("ok", data.commit
+        ? `已上传「${data.name}」（提交 ${short(data.commit)}）。保存这一条以后，正文里才有它。`
+        : `「${data.name}」以前传过，直接用那一个。保存这一条以后，正文里才有它。`);
+      return data;
+    };
+    return { file, fetch: fetchAsset, upload: status ? upload : undefined };
+  }
+
   // 正在改的那一条（一次只改一条）。
   let editing = null;
   // 正在拖的那一条（文件页里的序号）。
@@ -705,7 +749,7 @@
     const review = h("input", { type: "date", class: "prop-review", value: d.defaults.review_by || "", "aria-label": "复核日期" });
     const holder = h("div", { class: "blocks" });
     const status = h("div", { role: "status" });
-    const ed = editor.editBody(holder, "", {});
+    const ed = editor.editBody(holder, "", { assets: assetsFor(d.path, status) });
     handles.push(ed);
     let form = null;
     const close = () => {
@@ -785,7 +829,7 @@
       editing = null;
       body.replaceChildren();
       status.replaceChildren();
-      const s = editor.showBody(body, it.body);
+      const s = editor.showBody(body, it.body, assetsFor(d.path));
       if (!s.ok) {
         setHandle(null);
         body.replaceChildren(
@@ -847,7 +891,7 @@
           });
         }, 300);
       };
-      const ed = editor.editBody(holder, draft ? draft.body : it.body, { onChange: changed, original: it.body });
+      const ed = editor.editBody(holder, draft ? draft.body : it.body, { onChange: changed, original: it.body, assets: assetsFor(d.path, status) });
       if (!ed.ok) {
         status.replaceChildren(h("div", { class: "note err", role: "alert" }, `草稿里有${ed.unsupported.join("、")}，编辑器表示不了。`));
         return;
@@ -865,7 +909,7 @@
       const cancel = h("button", { type: "button", class: "secondary", onclick: () => { clearTimeout(timer); drafts.drop(it.id); readOnly(); } }, "放弃");
       actions.replaceChildren(save, cancel, state);
       status.replaceChildren(h("p", { class: "muted small" },
-        "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**），行首打 / 挑块的种类（/bg 是表格，表格里 Tab 跳格、回车到下一行）。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。改的时候草稿存在这个浏览器里；保存会做成上下文仓库里的一个提交，提交者是你。"));
+        "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**），行首打 / 挑块的种类（/bg 是表格，表格里 Tab 跳格、回车到下一行；/tp 插图片、/fj 插附件，也可以直接粘贴、拖进来）。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。改的时候草稿存在这个浏览器里；保存会做成上下文仓库里的一个提交，提交者是你。"));
       if (draft) changed();
       // 别的条目先不能点“改这一条”，也不能排顺序、加、归档。
       lockOthers(actions);
