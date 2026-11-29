@@ -455,10 +455,28 @@ pub(crate) async fn item(State(state): State<AppState>, Path(id): Path<String>) 
         }
         _ => Vec::new(),
     };
+    // 提到别的条目（`docs/editor.md` E3）：这一条正文里提到的，和正文里提到这一条的（生效的条目里找）。
+    // 提到的那条不生效了（归档、被取代）时 `title` 为空。
+    let corpus = index.corpus();
+    let mentions: Vec<Value> = tcms_core::mentions(&row.body)
+        .iter()
+        .map(|m| {
+            let it = corpus.get(m.as_str());
+            json!({"id": m.as_str(), "title": it.map(|c| &c.title), "kind": it.map(|c| c.kind.as_str())})
+        })
+        .collect();
+    let mentioned_by: Vec<Value> = corpus
+        .items()
+        .iter()
+        .filter(|it| it.id != id && tcms_core::mentions_id(&it.body, &id))
+        .map(|it| json!({"id": it.id, "title": it.title, "kind": it.kind.as_str()}))
+        .collect();
     Ok(Json(json!({
         "item": row,
         "superseded_by": superseded_by,
         "promote_to": promote_to,
+        "mentions": mentions,
+        "mentioned_by": mentioned_by,
     })))
 }
 

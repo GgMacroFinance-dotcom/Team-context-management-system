@@ -500,6 +500,19 @@
     const d = await api("GET", `/api/items/${enc(id)}`);
     const it = d.item;
     const status = h("div", { id: "edit-status" });
+    // 正文先照原文显示，编辑器加载好了换成块（图片显示出来，提到的条目点得到）。
+    const body = h("div", { class: "blocks" }, h("pre", { class: "body" }, it.body || "（空）"));
+    if (it.body) {
+      loadEditor().then((editor) => {
+        if (!body.isConnected) return;
+        const holder = h("div", {});
+        const s = editor.showBody(holder, it.body, { assets: assetsFor(it.path), mentions: mentionsFor() });
+        if (s.ok) {
+          views.push(s);
+          body.replaceChildren(holder);
+        }
+      }, () => { /* 编辑器加载不了就看原文 */ });
+    }
     const parts = [
       h("div", { class: "crumbs" }, h("a", { href: "#/items" }, "← 条目列表"), " · ", h("a", { href: "#/due" }, "待复核")),
       h("h1", {}, it.title),
@@ -515,9 +528,11 @@
         ["复核日期", it.review_by],
         ["取代了", it.supersedes ? h("a", { href: `#/items/${enc(it.supersedes)}` }, it.supersedes) : null],
         ["被取代", d.superseded_by.length ? d.superseded_by.map((s, i) => [i ? "、" : "", h("a", { href: `#/items/${enc(s)}` }, s)]) : null],
+        ["提到了", mentionList(d.mentions)],
+        ["被这些条目提到", mentionList(d.mentioned_by)],
       ])),
       h("h2", {}, "正文"),
-      h("pre", { class: "body" }, it.body || "（空）"),
+      body,
     ];
     if (it.status === "active") parts.push(h("h2", {}, "改这一条"), editItem(it, status), status);
     if (d.promote_to.length) parts.push(h("h2", {}, "提到更大范围"), promoteItem(it, d.promote_to));
@@ -586,6 +601,20 @@
     };
     return { file, fetch: fetchAsset, upload: status ? upload : undefined };
   }
+
+  // 提到别的条目（docs/editor.md E3）：打 @ 搜条目（和条目列表的搜索一样），点提到的链接到那一条的条目页。
+  function mentionsFor() {
+    return {
+      search: async (q) => (await api("GET", `/api/items?q=${enc(q)}`)).items.slice(0, 8)
+        .map((x) => ({ id: x.id, title: x.title, kind: kindWord(x.kind), scope: x.scope })),
+      open: (id) => { location.hash = `#/items/${enc(id)}`; },
+    };
+  }
+  // 条目页上“提到了”“被这些条目提到”：一串链接；提到的那条不生效了时写明。
+  const mentionList = (list) => (list && list.length
+    ? list.map((m, i) => [i ? "、" : "", h("a", { href: `#/items/${enc(m.id)}` }, m.title || m.id),
+      m.title ? "" : h("span", { class: "muted small" }, "（已不生效）")])
+    : null);
 
   // 正在改的那一条（一次只改一条）。
   let editing = null;
@@ -749,7 +778,7 @@
     const review = h("input", { type: "date", class: "prop-review", value: d.defaults.review_by || "", "aria-label": "复核日期" });
     const holder = h("div", { class: "blocks" });
     const status = h("div", { role: "status" });
-    const ed = editor.editBody(holder, "", { assets: assetsFor(d.path, status) });
+    const ed = editor.editBody(holder, "", { assets: assetsFor(d.path, status), mentions: mentionsFor() });
     handles.push(ed);
     let form = null;
     const close = () => {
@@ -829,7 +858,7 @@
       editing = null;
       body.replaceChildren();
       status.replaceChildren();
-      const s = editor.showBody(body, it.body, assetsFor(d.path));
+      const s = editor.showBody(body, it.body, { assets: assetsFor(d.path), mentions: mentionsFor() });
       if (!s.ok) {
         setHandle(null);
         body.replaceChildren(
@@ -891,7 +920,7 @@
           });
         }, 300);
       };
-      const ed = editor.editBody(holder, draft ? draft.body : it.body, { onChange: changed, original: it.body, assets: assetsFor(d.path, status) });
+      const ed = editor.editBody(holder, draft ? draft.body : it.body, { onChange: changed, original: it.body, assets: assetsFor(d.path, status), mentions: mentionsFor() });
       if (!ed.ok) {
         status.replaceChildren(h("div", { class: "note err", role: "alert" }, `草稿里有${ed.unsupported.join("、")}，编辑器表示不了。`));
         return;
@@ -909,7 +938,7 @@
       const cancel = h("button", { type: "button", class: "secondary", onclick: () => { clearTimeout(timer); drafts.drop(it.id); readOnly(); } }, "放弃");
       actions.replaceChildren(save, cancel, state);
       status.replaceChildren(h("p", { class: "muted small" },
-        "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**），行首打 / 挑块的种类（/bg 是表格，表格里 Tab 跳格、回车到下一行；/tp 插图片、/fj 插附件，也可以直接粘贴、拖进来）。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。改的时候草稿存在这个浏览器里；保存会做成上下文仓库里的一个提交，提交者是你。"));
+        "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**），行首打 / 挑块的种类（/bg 是表格，表格里 Tab 跳格、回车到下一行；/tp 插图片、/fj 插附件，也可以直接粘贴、拖进来；打 @ 提到别的条目）。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。改的时候草稿存在这个浏览器里；保存会做成上下文仓库里的一个提交，提交者是你。"));
       if (draft) changed();
       // 别的条目先不能点“改这一条”，也不能排顺序、加、归档。
       lockOthers(actions);

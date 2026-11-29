@@ -205,7 +205,7 @@ li.ProseMirror-selectednode { outline: none; }
 .props { display: flex; flex-direction: column; gap: 10px; }
 .props label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .draft-note .actions { margin-top: 8px; }
-.slash-menu {
+.slash-menu, .mention-menu {
   position: absolute; z-index: 20; min-width: 160px; max-height: 300px; overflow-y: auto; padding: 4px;
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
 }
@@ -237,3 +237,8 @@ li.ProseMirror-selectednode { outline: none; }
 .blocks .tcms-image img { max-width: 100%; height: auto; vertical-align: bottom; border-radius: 4px; }
 .blocks .tcms-image.missing { display: inline-block; padding: 2px 6px; border: 1px dashed var(--line); border-radius: 4px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .blocks .tcms-image.ProseMirror-selectednode img, .blocks .tcms-image.ProseMirror-selectednode { outline: 2px solid var(--accent); }
+/* 提到别的条目（docs/editor.md E3）：和普通链接区分开；候选列表里的说明、类型和范围。 */
+.blocks .tcms-body a.mention { text-decoration: none; background: var(--badge); border-radius: 4px; padding: 0 3px; }
+.blocks .tcms-body a.mention::before { content: "@"; color: var(--muted); }
+.slash-note { padding: 6px 10px; color: var(--muted); font-size: 13px; }
+.slash-meta { margin-left: 8px; color: var(--muted); font-size: 12px; }
