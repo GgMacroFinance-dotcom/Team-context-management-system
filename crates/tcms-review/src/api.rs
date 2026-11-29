@@ -681,16 +681,74 @@ pub(crate) async fn file(State(state): State<AppState>, Path(path): Path<String>
             })
         })
         .collect();
+    let scope = tcms_core::scope_of_path(&path).map(|s| s.to_string());
+    let proposals = file_proposals(&state, &path, scope.as_deref(), &parsed.items, corpus).await?;
     let d = &parsed.defaults;
     Ok(Json(json!({
         "path": path,
-        "scope": tcms_core::scope_of_path(&path).map(|s| s.to_string()),
+        "scope": scope,
         "commit": commit,
         "text": text,
         "defaults": {"kind": d.kind, "tags": d.tags, "owner": d.owner, "review_by": d.review_by},
         "items": items,
         "warnings": parsed.warnings,
+        "proposals": proposals,
     })))
+}
+
+/// 这一页上待审核的提议（`docs/editor.md` E4）：要改、取代、归档这个文件里某一条的，和新建时默认写进这个文件的。
+/// 编辑器在那一条上标出差异，接受、拒绝还是走 `/api/proposals/{id}/accept`、`reject`，结果和审计和审核页一样。
+async fn file_proposals(
+    state: &AppState,
+    path: &str,
+    scope: Option<&str>,
+    items: &[tcms_core::ParsedItem],
+    corpus: &tcms_search::Corpus,
+) -> Result<Vec<Value>, ApiError> {
+    let ids: HashSet<&str> = items
+        .iter()
+        .filter_map(|it| it.id.as_ref().map(|i| i.as_str()))
+        .collect();
+    let open = state
+        .live
+        .store()
+        .list_proposals(Some("open"))
+        .await
+        .map_err(store_error)?;
+    let here = |p: &ProposalRow| match p.item_id.as_deref() {
+        Some(id) => ids.contains(id),
+        None => {
+            p.action == "create"
+                && matches!(
+                    (p.scope.parse::<Scope>(), p.kind.parse::<Kind>()),
+                    (Ok(s), Ok(k)) if default_path(&s, k) == path
+                )
+        }
+    };
+    Ok(open
+        .iter()
+        .filter(|p| here(p))
+        .map(|p| {
+            let current = p.item_id.as_deref().and_then(|id| corpus.get(id));
+            let stale = match (current, p.base_revision) {
+                (Some(c), Some(base)) => c.revision != base,
+                _ => false,
+            };
+            // 换了范围的取代是晋升：批准以后写进别的文件，这里的这条变成被取代。
+            let promotion = (p.action == "supersede" && scope.is_some_and(|s| s != p.scope))
+                .then(|| json!({"from": scope, "to": p.scope}));
+            let mut v = summary(p);
+            v["base_revision"] = json!(p.base_revision);
+            v["body"] = json!(p.body);
+            v["tags"] = json!(p.tags);
+            v["review_by"] = json!(p.review_by);
+            v["reason"] = json!(p.reason);
+            v["stale"] = json!(stale);
+            v["current_revision"] = json!(current.map(|c| c.revision));
+            v["promotion"] = json!(promotion);
+            v
+        })
+        .collect())
 }
 
 /// 整页保存时文件里的一条。有 `id` 的是原有的（要带 `base_revision`），没有的是新加的。

@@ -2,11 +2,13 @@
 // 网页上是全局的 `tcmsEditor`：`showBody` 只读显示一条正文，`editBody` 打开来改（E1）。
 // 图片、附件（E3）：两个都可以给 `Assets`（这一条在哪个文件、怎么带令牌取和传），见 assets.ts。
 // 提到别的条目（E3）：两个都可以给 `Mentions`（怎么搜条目、怎么打开一条），见 mention.ts。
+// 提议（E4）：`showDiff` 把现在的正文和提议的正文比出来，只读显示，见 diff.ts。
 
-import { EditorState } from "prosemirror-state";
-import { EditorView } from "prosemirror-view";
+import { EditorState, Plugin } from "prosemirror-state";
+import { Decoration, DecorationSet, EditorView } from "prosemirror-view";
 
 import { type Assets, assetsPlugin } from "./assets.ts";
+import { type Diffed, diffMarkdown } from "./diff.ts";
 import { type Mentions, mentionPlugin } from "./mention.ts";
 import { UnsupportedError, toDoc } from "./markdown.ts";
 
@@ -40,6 +42,46 @@ export function showBody(el: HTMLElement, markdown: string, options: ShowOptions
     attributes: { class: "tcms-body" },
   });
   return { ok: true, unsupported: [], destroy: () => view.destroy() };
+}
+
+export interface ShownDiff extends Shown {
+  /** 两边一样。 */
+  same: boolean;
+}
+
+/**
+ * 提议（E4）：在 `el` 里把 `before`（现在的正文）改成 `after`（提议的正文）的差异显示成只读的块，
+ * 删掉的标 `diff-removed`（字是 `<del>`），加上的标 `diff-added`（字是 `<ins>`）。表示不了时不碰 `el`。
+ */
+export function showDiff(el: HTMLElement, before: string, after: string, options: ShowOptions = {}): ShownDiff {
+  let d: Diffed;
+  try {
+    d = diffMarkdown(before, after);
+  } catch (e) {
+    if (e instanceof UnsupportedError) return { ok: false, unsupported: e.what, same: false, destroy() {} };
+    throw e;
+  }
+  const decorations = DecorationSet.create(
+    d.doc,
+    d.marks.map((m) =>
+      m.block
+        ? Decoration.node(m.from, m.to, { class: `diff-${m.change}`, "data-diff": m.change })
+        : Decoration.inline(m.from, m.to, { nodeName: m.change === "added" ? "ins" : "del", class: `diff-${m.change}` }),
+    ),
+  );
+  const view = new EditorView(el, {
+    state: EditorState.create({
+      doc: d.doc,
+      plugins: [
+        assetsPlugin(options.assets ?? null),
+        mentionPlugin(options.mentions ?? null),
+        new Plugin({ props: { decorations: () => decorations } }),
+      ],
+    }),
+    editable: () => false,
+    attributes: { class: "tcms-body tcms-diff" },
+  });
+  return { ok: true, unsupported: [], same: d.same, destroy: () => view.destroy() };
 }
 
 export { editBody } from "./edit.ts";
