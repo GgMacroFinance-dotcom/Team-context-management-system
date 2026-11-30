@@ -1,10 +1,10 @@
-// 正文里挪块（docs/editor.md 最后一节）：Alt+Shift+↑↓ 和拖把手用的同一个函数，不用浏览器。
+// 正文里挪块、列表里挪一项（docs/editor.md 最后几节）：Alt+Shift+↑↓ 和拖把手用的同一个函数，不用浏览器。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { undo } from "prosemirror-history";
 
-import { moveBlock, moveTopBlock, topIndex } from "../src/blocks.ts";
+import { itemsAt, moveBlock, moveChild, moveTopBlock, topIndex } from "../src/blocks.ts";
 import { open } from "./fake-view.ts";
 
 const MD = "### 标题\n\n第一段。\n\n- 甲\n- 乙\n\n> 引用\n\n---\n\n| 表头 |\n| --- |\n| 格 |";
@@ -44,8 +44,38 @@ test("挪光标所在的块（Alt+Shift+↑↓ 用的命令），挪到头了不
   assert.equal(v.markdown, "第一段。\n\n第二段。\n\n第三段。");
 });
 
-test("列表里的光标挪的是整个列表", () => {
+test("列表里的光标挪的是这一项，挪到头了挪整个列表", () => {
   const v = open("开头。\n\n- 甲\n- 乙|\n\n结尾。");
+  v.run(moveBlock(-1));
+  assert.equal(v.markdown, "开头。\n\n- 乙\n- 甲\n\n结尾。");
+  assert.deepEqual(itemsAt(v.state).map((s) => s.index), [0], "光标跟着这一项");
+  // 已经是第一项：往外一层，挪整个列表。
+  v.run(moveBlock(-1));
+  assert.equal(v.markdown, "- 乙\n- 甲\n\n开头。\n\n结尾。");
+  assert.equal(v.run(moveBlock(-1)), false, "整个列表也在最前了");
+  // 连着挪的几下在撤销历史里并成一步，撤销一次回到最开始。
+  v.run(undo);
+  assert.equal(v.markdown, "开头。\n\n- 甲\n- 乙\n\n结尾。");
+});
+
+test("嵌套的列表：先在里面那层挪，到头了挪外面那一项", () => {
+  const v = open("- 甲\n  - 子一|\n  - 子二\n- 乙");
   v.run(moveBlock(1));
-  assert.equal(v.markdown, "开头。\n\n结尾。\n\n- 甲\n- 乙");
+  assert.equal(v.markdown, "- 甲\n  - 子二\n  - 子一\n- 乙");
+  // 子一已经在里面那层的最后：挪的是外面的“甲”（带着子列表）。
+  v.run(moveBlock(1));
+  assert.equal(v.markdown, "- 乙\n- 甲\n  - 子二\n  - 子一");
+});
+
+test("拖一项（moveChild）：有序列表重新编号，待办的勾跟着走；组不对、越界不算", () => {
+  const v = open("前面。\n\n1. 一\n2. 二\n3. 三\n\n- [ ] 未做\n- [x] 做了");
+  const list = itemsAt(open("前面。\n\n1. |一\n2. 二\n3. 三").state)[0];
+  v.dispatch(moveChild(v.state, list.start, 2, 0)!);
+  assert.equal(v.markdown, "前面。\n\n1. 三\n2. 一\n3. 二\n\n- [ ] 未做\n- [x] 做了");
+  assert.equal(moveChild(v.state, list.start, 0, 1), null, "原地");
+  assert.equal(moveChild(v.state, list.start, 3, 0), null, "越界");
+  assert.equal(moveChild(v.state, list.start + 1, 0, 2), null, "不是一组的开头");
+  const tasks = itemsAt(open("前面。\n\n1. 一\n2. 二\n3. 三\n\n- [ ] |未做\n- [x] 做了").state)[0];
+  v.dispatch(moveChild(v.state, tasks.start, 1, 0)!);
+  assert.equal(v.markdown, "前面。\n\n1. 三\n2. 一\n3. 二\n\n- [x] 做了\n- [ ] 未做");
 });

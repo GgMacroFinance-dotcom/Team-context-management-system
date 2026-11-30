@@ -205,6 +205,8 @@ main > .meta, .item-section .meta { color: var(--muted); font-size: 13px; displa
 .block-drop-line { position: absolute; left: 24px; right: 8px; height: 2px; margin-top: -1px; background: var(--accent); pointer-events: none; }
 /* 触屏：把手按住就拖，不让浏览器拿去滚动；手指点的地方大一些。 */
 .block-handle { touch-action: none; -webkit-touch-callout: none; }
+/* 列表里一项的小把手：在这一项的符号左边（left 由编辑器设）。 */
+.block-handle.item-handle { width: 14px; font-size: 11px; }
 @media (pointer: coarse) { .block-handle { left: 0; width: 26px; height: 32px; line-height: 32px; } }
 .item-section .actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 .item-section .actions:empty { display: none; }
