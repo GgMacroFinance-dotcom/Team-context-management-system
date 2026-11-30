@@ -78,13 +78,18 @@ struct Peer {
     synced: bool,
 }
 
-/// 一条的内容：标题、正文、标签、复核日期（空字符串是不用复核）。
+/// 一条的内容：标题、正文、标签、复核日期（空字符串是不用复核）、类型、负责人（空字符串是没写）。
+/// 类型、负责人是后加的：之前存进 PostgreSQL 的房间里没有，读出来是空的。
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub(crate) struct Snapshot {
     pub title: String,
     pub body: String,
     pub tags: Vec<String>,
     pub review_by: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub owner: String,
 }
 
 impl Snapshot {
@@ -96,6 +101,8 @@ impl Snapshot {
             body: changed(&self.body, &old.body),
             tags: (self.tags != old.tags).then(|| self.tags.clone()),
             review_by: changed(&self.review_by, &old.review_by),
+            kind: changed(&self.kind, &old.kind),
+            owner: changed(&self.owner, &old.owner),
         }
     }
 }
@@ -141,6 +148,8 @@ pub(crate) enum Control {
         title: Option<String>,
         tags: Option<Vec<String>>,
         review_by: Option<String>,
+        kind: Option<String>,
+        owner: Option<String>,
     },
     /// 马上写提交（点了“改完了”），不等停手。
     Flush,
@@ -313,6 +322,7 @@ impl RoomState {
         json!({
             "type": "joined", "item": self.item, "revision": self.revision, "title": self.snap.title,
             "body": self.snap.body, "tags": self.snap.tags, "review_by": self.snap.review_by,
+            "kind": self.snap.kind, "owner": self.snap.owner,
             "seed": seed, "ready": self.ready, "epoch": format!("{:x}", self.epoch), "dirty": self.dirty,
             "editors": self.peers.values().map(|p| p.who.name.clone()).collect::<Vec<_>>(),
         })
@@ -505,6 +515,8 @@ impl RoomState {
                 title,
                 tags,
                 review_by,
+                kind,
+                owner,
             } => {
                 if self.asked.map(|(a, _)| a) != Some(id) {
                     return None;
@@ -523,6 +535,8 @@ impl RoomState {
                     body,
                     tags: tags.unwrap_or_else(|| self.snap.tags.clone()),
                     review_by: review_by.unwrap_or_else(|| self.snap.review_by.clone()),
+                    kind: kind.unwrap_or_else(|| self.snap.kind.clone()),
+                    owner: owner.unwrap_or_else(|| self.snap.owner.clone()),
                 };
                 // 最后改的人走了（改到一半点到别处）时，提交者是这次答话的人。
                 let who = self
@@ -877,6 +891,8 @@ fn snapshot_of(c: &tcms_search::CorpusItem) -> Snapshot {
         body: c.body.clone(),
         tags: c.tags.clone(),
         review_by: c.review_by.clone().unwrap_or_default(),
+        kind: c.kind.as_str().to_owned(),
+        owner: c.owner.clone().unwrap_or_default(),
     }
 }
 
@@ -1296,6 +1312,8 @@ mod tests {
                     title: None,
                     tags: None,
                     review_by: None,
+                    kind: None,
+                    owner: None,
                 },
                 t0
             )
@@ -1310,6 +1328,8 @@ mod tests {
                     title: None,
                     tags: None,
                     review_by: None,
+                    kind: None,
+                    owner: None,
                 },
                 t0,
             )
@@ -1354,6 +1374,8 @@ mod tests {
                     title: None,
                     tags: None,
                     review_by: None,
+                    kind: None,
+                    owner: None,
                 },
                 t0
             )
@@ -1371,6 +1393,8 @@ mod tests {
                     title: Some("新标题".into()),
                     tags: None,
                     review_by: None,
+                    kind: None,
+                    owner: None,
                 },
                 t0,
             )
@@ -1398,6 +1422,8 @@ mod tests {
                     title: None,
                     tags: None,
                     review_by: None,
+                    kind: None,
+                    owner: None,
                 },
                 t0,
             )
@@ -1461,6 +1487,8 @@ mod tests {
                     title: None,
                     tags: None,
                     review_by: None,
+                    kind: None,
+                    owner: None,
                 },
                 t0 + ASK_TIMEOUT,
             )
@@ -1479,6 +1507,7 @@ mod tests {
                 body: "正文".into(),
                 tags: vec!["a".into()],
                 review_by: String::new(),
+                ..Default::default()
             },
         );
         let mut a = Client::join(&mut room, 1, "甲");
@@ -1497,6 +1526,8 @@ mod tests {
             title: None,
             tags,
             review_by: None,
+            kind: None,
+            owner: None,
         };
         assert!(room.control(1, content(&a, None), t0).is_none());
         a.pump(&mut room);
@@ -1514,6 +1545,17 @@ mod tests {
         let edit = job.new.edit_from(&job.old);
         assert_eq!(edit.tags, Some(vec!["a".into(), "b".into()]));
         assert!(edit.title.is_none() && edit.body.is_none() && edit.review_by.is_none());
+        assert!(edit.kind.is_none() && edit.owner.is_none());
+        // 类型、负责人也只写改了的；之前存的房间里没有（空的）时，回答里不带就照旧。
+        let mut k = job.old.clone();
+        k.kind = "rule".into();
+        k.owner = "研究部".into();
+        let e = k.edit_from(&job.old);
+        assert_eq!(
+            (e.kind.as_deref(), e.owner.as_deref()),
+            (Some("rule"), Some("研究部"))
+        );
+        assert!(e.title.is_none() && e.tags.is_none());
         // 写的人说没有改动（写法变了）：也算写好了。
         room.saved(&job, Saved::Unchanged, t0);
         assert!(!room.dirty && room.revision() == 1);
@@ -1591,6 +1633,8 @@ mod tests {
                 title: None,
                 tags: None,
                 review_by: None,
+                kind: None,
+                owner: None,
             },
             t0,
         );
@@ -1667,6 +1711,8 @@ mod tests {
                     title: Some("t".into()),
                     tags: None,
                     review_by: None,
+                    kind: None,
+                    owner: None,
                 },
                 t0,
             )
@@ -1736,6 +1782,8 @@ mod tests {
                     title: None,
                     tags: None,
                     review_by: None,
+                    kind: None,
+                    owner: None,
                 },
                 t0,
             )

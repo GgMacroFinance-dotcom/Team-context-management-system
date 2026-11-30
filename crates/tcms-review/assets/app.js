@@ -765,13 +765,21 @@
     if (!b.hasAttribute("data-fixed")) b.disabled = false;
   });
 
-  // 新加一条：插在第 `at` 条前面。类型、标签默认用文件开头写的。
+  // 边栏里挑类型的下拉框。
+  const kindSelect = (value) => {
+    const kinds = Object.keys(KIND);
+    const el = h("select", { class: "prop-kind", "aria-label": "类型" },
+      kinds.map((k) => h("option", { value: k }, `${KIND[k]}（${k}）`)));
+    el.value = kinds.includes(value) ? value : "fact";
+    return el;
+  };
+  const ownerInput = (value) => h("input", { type: "text", class: "prop-owner", value: value || "", placeholder: "人的名字或团队，可以空着", "aria-label": "负责人" });
+
+  // 新加一条：插在第 `at` 条前面。类型、标签、负责人默认用文件开头写的。
   function newItem(d, editor, handles, page, list, at) {
     if (editing) return;
-    const kinds = Object.keys(KIND);
-    const kind = h("select", { class: "prop-kind", "aria-label": "类型" },
-      kinds.map((k) => h("option", { value: k }, `${KIND[k]}（${k}）`)));
-    kind.value = kinds.includes(d.defaults.kind) ? d.defaults.kind : "fact";
+    const kind = kindSelect(d.defaults.kind);
+    const owner = ownerInput(d.defaults.owner);
     const title = h("input", { type: "text", class: "prop-title", value: "", "aria-label": "标题", placeholder: "新条目的标题" });
     const tags = h("input", { type: "text", class: "prop-tags", value: (d.defaults.tags || []).join("、"), placeholder: "用顿号或逗号隔开", "aria-label": "标签" });
     const review = h("input", { type: "date", class: "prop-review", value: d.defaults.review_by || "", "aria-label": "复核日期" });
@@ -795,6 +803,7 @@
       save.disabled = true;
       const item = { kind: kind.value, title: t, body: ed.markdown(), tags: splitTags(tags.value) };
       if (review.value) item.review_by = review.value;
+      if (owner.value.trim() !== (d.defaults.owner || "")) item.owner = owner.value.trim();
       if (!await page.add(at, item, status)) save.disabled = false;
     } }, "保存");
     const cancel = h("button", { type: "button", class: "secondary", onclick: close }, "放弃");
@@ -806,6 +815,7 @@
           h("label", {}, "标题", title),
           h("label", {}, "类型", kind),
           h("label", {}, "标签", tags),
+          h("label", {}, "负责人", owner),
           h("label", {}, "复核日期（空着表示不用复核）", review))),
       h("div", { class: "actions" }, save, cancel),
       status);
@@ -1034,6 +1044,8 @@
       const title = h("input", { type: "text", class: "prop-title", value: it.title, "aria-label": "标题" });
       const tags = h("input", { type: "text", class: "prop-tags", value: it.tags.join("、"), placeholder: "用顿号或逗号隔开", "aria-label": "标签" });
       const review = h("input", { type: "date", class: "prop-review", value: it.review_by || "", "aria-label": "复核日期" });
+      const kind = kindSelect(it.kind);
+      const owner = ownerInput(it.owner);
       const state = h("span", { class: "muted small collab-state", role: "status" }, "正在连上…");
       const people = h("span", { class: "muted small collab-people" });
       const holder = h("div", { class: "blocks" });
@@ -1055,6 +1067,9 @@
           title.value = m.title;
           tags.value = m.tags.join("、");
           review.value = m.review_by;
+          // 之前播的种里没有类型、负责人：照这一条现在的显示。
+          if (m.kind) kind.value = m.kind;
+          owner.value = m.kind ? m.owner : it.owner || "";
         },
         onPeople: (names) => {
           const others = [...new Set(names)];
@@ -1068,13 +1083,17 @@
       title.addEventListener("input", () => c.setMeta({ title: title.value.trim() }));
       tags.addEventListener("input", () => c.setMeta({ tags: splitTags(tags.value) }));
       review.addEventListener("input", () => c.setMeta({ review_by: review.value }));
+      kind.addEventListener("change", () => c.setMeta({ kind: kind.value }));
+      owner.addEventListener("input", () => c.setMeta({ owner: owner.value.trim() }));
       setHandle(c);
       editing = { dirty: () => c.pending(), destroy: () => c.destroy() };
       body.replaceChildren(h("div", { class: "edit-grid" },
         holder,
         h("div", { class: "props" },
           h("label", {}, "标题", title),
+          h("label", {}, "类型", kind),
           h("label", {}, "标签", tags),
+          h("label", {}, "负责人", owner),
           h("label", {}, "复核日期（空着表示不用复核）", review))));
       const done = h("button", { type: "button", class: "primary", onclick: finish }, "改完了");
       actions.replaceChildren(done, state, people);
@@ -1143,7 +1162,7 @@
           diff.replaceChildren();
           const shown = editor.showDiff(diff, now.body, c.markdown(), { assets: assetsFor(d.path), mentions: mentionsFor() });
           if (!shown.ok) diff.replaceChildren(h("pre", { class: "body" }, now.body || "（空）"));
-          else if (shown.same) diff.replaceChildren(h("p", { class: "muted small" }, "正文一样（可能只改了标题、标签、复核日期）。"));
+          else if (shown.same) diff.replaceChildren(h("p", { class: "muted small" }, "正文一样（可能只改了标题、类型、标签、负责人、复核日期）。"));
         } catch (e) {
           diff.replaceChildren(h("p", { class: "muted small" }, `取不到现在的版本：${e.message}`));
         }
@@ -1184,6 +1203,7 @@
         badge(kindWord(it.kind)),
         h("span", {}, it.id ? `第 ${it.revision ?? "?"} 版` : "还没有 id（tcms assign-ids），先不能改"),
         it.tags.length ? h("span", {}, it.tags.join("、")) : null,
+        it.owner ? h("span", {}, `负责人 ${it.owner}`) : null,
         it.review_by ? h("span", {}, `复核 ${it.review_by}`) : null,
         offers.length ? badge(`${offers.length} 条提议待审核`, "open") : null,
         it.collab ? badge(it.collab.editors.length ? `${it.collab.editors.join("、")} 正在一起改` : "一起改的还没写进去", "open collab-badge") : null),
@@ -1360,6 +1380,10 @@
     const title = h("input", { type: "text", id: "item-title", value: it.title });
     const tags = h("input", { type: "text", id: "item-tags", value: it.tags.join("、"), placeholder: "用顿号或逗号隔开" });
     const review = h("input", { type: "date", id: "item-review", value: it.review_by || "" });
+    const kind = kindSelect(it.kind);
+    kind.id = "item-kind";
+    const owner = ownerInput(it.owner);
+    owner.id = "item-owner";
     const body = h("textarea", { id: "item-body", value: it.body });
     const save = h("button", { type: "submit", class: "primary" }, "保存");
     const form = h("form", {
@@ -1372,6 +1396,8 @@
         const newTags = tags.value.split(/[,，、]/).map((t) => t.trim()).filter(Boolean);
         if (newTags.join("\u0000") !== it.tags.join("\u0000")) change.tags = newTags;
         if (review.value !== (it.review_by || "")) change.review_by = review.value;
+        if (kind.value !== it.kind) change.kind = kind.value;
+        if (owner.value.trim() !== (it.owner || "")) change.owner = owner.value.trim();
         if (Object.keys(change).length === 1) {
           status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "没有改动。"));
           return;
@@ -1390,7 +1416,9 @@
       },
     },
     h("label", {}, "标题", title),
+    h("label", {}, "类型", kind),
     h("label", {}, "标签", tags),
+    h("label", {}, "负责人", owner),
     h("label", {}, "复核日期（清空表示不用复核）", review),
     h("label", {}, "正文（Markdown，不能有一级、二级标题）", body),
     h("div", { class: "actions" }, save),

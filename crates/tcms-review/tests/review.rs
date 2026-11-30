@@ -680,6 +680,51 @@ async fn due_browse_and_edit() {
         ("rule", vec!["来源".to_owned()])
     );
 
+    // 改类型、负责人（2026-11-30）；不认识的类型、负责人里有换行或 `--` 挡下。
+    let r = post(
+        &f,
+        &format!("/api/items/{RULE}/edit"),
+        json!({"base_revision": 2, "kind": "decision", "owner": "研究部 张三"}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let rule = f.store.get_item(RULE).await.unwrap().unwrap();
+    assert_eq!(
+        (rule.kind.as_str(), rule.owner.as_deref(), rule.revision),
+        ("decision", Some("研究部 张三"), 3)
+    );
+    let text = head_text(&f, &rule.path).unwrap();
+    assert!(
+        text.contains(&format!(
+            "<!-- ctx id={RULE} kind=decision tags=来源 owner=\"研究部 张三\""
+        )),
+        "{text}"
+    );
+    let commits = git(&f.path, &["rev-list", "--count", "HEAD"]);
+    for bad in [
+        json!({"base_revision": 3, "kind": "不是类型"}),
+        json!({"base_revision": 3, "owner": "甲\n乙"}),
+        json!({"base_revision": 3, "owner": "甲--> 乙"}),
+    ] {
+        let r = post(&f, &format!("/api/items/{RULE}/edit"), bad.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    assert_eq!(git(&f.path, &["rev-list", "--count", "HEAD"]), commits);
+    // 负责人给空的：去掉。
+    let r = post(
+        &f,
+        &format!("/api/items/{RULE}/edit"),
+        json!({"base_revision": 3, "owner": ""}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(f.store.get_item(RULE).await.unwrap().unwrap().owner, None);
+
     f.store.drop_schema().await.unwrap();
 }
 
@@ -1539,10 +1584,10 @@ async fn save_whole_file() {
         "archived"
     );
 
-    // 请求本身不对：一条写了两次、原有的给类型、只给 id 不给版本号、不是条目文件。
+    // 请求本身不对：一条写了两次、原有的给了不认识的类型、只给 id 不给版本号、不是条目文件。
     for bad in [
         json!({"items": [{"id": LATER, "base_revision": 1}], "archive": [{"id": LATER, "base_revision": 1}]}),
-        json!({"items": [{"id": LATER, "base_revision": 1, "kind": "fact"}]}),
+        json!({"items": [{"id": LATER, "base_revision": 1, "kind": "不是类型"}]}),
         json!({"items": [{"id": LATER}]}),
         json!({"items": [{"title": "没有类型的新条目"}], "archive": []}),
         json!({"items": [], "extra": 1}),
