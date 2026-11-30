@@ -191,6 +191,18 @@ main > .meta, .item-section .meta { color: var(--muted); font-size: 13px; displa
   border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; background: var(--panel); min-height: 3em;
 }
 .blocks .tcms-body.editing:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* 正文里挪块：把手在每块左边的留白里，拖的时候一条线标出放在哪（位置由编辑器用 CSSOM 设）。 */
+.block-handles { position: relative; }
+.block-handles > .tcms-body.editing { padding-left: 28px; }
+.block-handle {
+  text-align: center; user-select: none;
+  position: absolute; left: 4px; width: 18px; height: 22px; padding: 0; border: 0; border-radius: 4px;
+  background: none; color: var(--muted); font-size: 12px; line-height: 22px; letter-spacing: -2px; cursor: grab;
+}
+.block-handle:hover { background: var(--badge); color: var(--text); }
+.block-handle[hidden], .block-drop-line[hidden] { display: none; }
+.block-dragging .block-handle { cursor: grabbing; }
+.block-drop-line { position: absolute; left: 24px; right: 8px; height: 2px; margin-top: -1px; background: var(--accent); pointer-events: none; }
 .item-section .actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 .item-section .actions:empty { display: none; }
 .compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin: 10px 0; }

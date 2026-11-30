@@ -26,6 +26,7 @@ import * as syncProtocol from "y-protocols/sync";
 import * as Y from "yjs";
 
 import { type Assets, assetsPlugin } from "./assets.ts";
+import { blockHandles } from "./blocks.ts";
 import { editPlugins } from "./commands.ts";
 import { type Mentions, mentionPlugin } from "./mention.ts";
 import { slashPlugin } from "./slash.ts";
@@ -286,6 +287,7 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
           slashPlugin(),
           ...tablePlugins(),
           ...editPlugins({ collab: true }),
+          blockHandles(),
           taskClick,
           clipboardPlugin,
         ],

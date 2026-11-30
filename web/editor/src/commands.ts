@@ -25,6 +25,7 @@ import { liftListItem, sinkListItem, splitListItem } from "prosemirror-schema-li
 import { TextSelection } from "prosemirror-state";
 import type { Command, EditorState, Plugin } from "prosemirror-state";
 
+import { moveBlock } from "./blocks.ts";
 import { MAX_HEADING, MIN_HEADING, schema } from "./schema.ts";
 
 const { nodes, marks } = schema;
@@ -171,6 +172,8 @@ export function editPlugins({ collab = false }: { collab?: boolean } = {}): Plug
     "Shift-Mod-.": wrapIn(nodes.blockquote),
     "Shift-Ctrl-0": setBlockType(nodes.paragraph),
     "Shift-Ctrl-\\": setBlockType(nodes.code_block),
+    "Alt-Shift-ArrowUp": moveBlock(-1),
+    "Alt-Shift-ArrowDown": moveBlock(1),
   };
   for (let level = MIN_HEADING; level <= MAX_HEADING; level++) {
     mod[`Shift-Ctrl-${level}`] = setBlockType(nodes.heading, { level });

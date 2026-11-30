@@ -1,7 +1,7 @@
 // 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条（进这一条的房间，“改完了”写成提交）、
 // 用 Markdown 快捷输入加块、勾待办、撤销；没改就“改完了”不提交；房间外面先改了时停下、列出不同；粘贴网页、代码编辑器里的 Markdown、
 // 纯文本，复制出来是 Markdown；表格（加行、跳格、对齐）；斜杠菜单、编辑时改标题、类型、标签、负责人；改到一半点到别处，回来接着改；
-// 整页：上移下移、加一条、归档，别人先改了时整页停下。两个人一起改见 scripts/collab-walk.js。
+// 正文里拖把手挪块、Alt+Shift+↑ 挪块；整页：上移下移、加一条、归档，别人先改了时整页停下。两个人一起改见 scripts/collab-walk.js。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/editor-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -29,7 +29,8 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   const errors = [];
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('pageerror', (e) => { errors.push(String(e)); log('ERR after', lastCheck, e.stack); });
-  const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png`, fullPage: true }); };
+  // 只截窗口：整页截图（fullPage）以后紧接着点“改完了”，无头 Chromium 里有时点不到（2026-11-30 试出来的）。
+  const shot = async (name) => { if (shots) await page.screenshot({ path: `${shots}/${name}.png` }); };
   const section = (id) => page.locator(`section[data-item="${id}"]`);
   const editor = (id) => section(id).locator('.tcms-body.editing');
   // 光标放到正文最后：点最后一块，再按 End（无头 Chromium 里 Ctrl+End 不一定挪到最后）。
@@ -227,6 +228,32 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   check(/<!-- ctx id=ctx_01JDX4M6Q8EEEEEEEEEEEEEEEE kind=decision tags="口径, 同比" owner="研究部 张三"/.test(props), '文件里标签、类型、负责人改了');
   check((await section(RULE).locator('.meta').textContent()).includes('负责人 研究部 张三'), '页面上显示负责人');
 
+  // 正文里挪块：鼠标停在一块上，左边出现把手，拖到别的块的上半截；Alt+Shift+↑ 把光标所在的块往上挪。
+  await open(RULE);
+  const first = editor(RULE).locator(':scope > p').first();
+  check((await first.textContent()).startsWith('同比按'), '第一块是“同比按…”那段');
+  await first.hover();
+  const handle = section(RULE).locator('.block-handle');
+  await handle.waitFor();
+  check(await editor(RULE).locator('.block-handle').count() === 0, '把手不在可编辑的区域里');
+  // 用鼠标一步步拖（Playwright 的 dragTo 在这里起不了浏览器的拖动）：按下、挪几步、到引用的上沿松开。
+  const hb = await handle.boundingBox();
+  const bq = await editor(RULE).locator(':scope > blockquote').first().boundingBox();
+  await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(hb.x + hb.width / 2, hb.y + hb.height / 2 + 10, { steps: 5 });
+  await page.mouse.move(bq.x + 40, bq.y + 2, { steps: 10 });
+  check(await section(RULE).locator('.block-drop-line:not([hidden])').count() === 1, '拖的时候有一条线标出放在哪');
+  await page.mouse.up();
+  const tops = () => editor(RULE).evaluate((el) => [...el.children].slice(0, 4).map((c) => c.tagName + ':' + c.textContent.slice(0, 3)));
+  check(JSON.stringify(await tops()) === JSON.stringify(['H3:例外', 'UL:春节月', 'P:同比按', 'BLOCKQUOTE:来源：']), `拖到引用前面：${await tops()}`);
+  await page.keyboard.press('Alt+Shift+ArrowUp');
+  check(JSON.stringify(await tops()) === JSON.stringify(['H3:例外', 'P:同比按', 'UL:春节月', 'BLOCKQUOTE:来源：']), `Alt+Shift+↑ 往上挪一块：${await tops()}`);
+  await shot('04b-move-block');
+  check(await done(RULE, '已写进去「同比和环比怎么算」：第 6 版'), '挪完写成第 6 版');
+  check(fileText().includes('### 例外\n\n同比按**上年同月**算，*不用*环比折算。\n\n- 春节月份看 1、2 月合计'), '文件里块的先后跟着变了');
+  check(await section(RULE).locator('.block-handle').count() === 0, '只读时没有把手');
+
   // 改到一半点到别处：改的留在服务端的房间里，页面上写明；回来再点“改这一条”接着改。
   await open(STEPS);
   await toEnd(STEPS);
@@ -255,7 +282,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   check(JSON.stringify(await order()) === JSON.stringify([STEPS, RULE, TABLE]), '页面上换了顺序');
   check(JSON.stringify(fileOrder()) === JSON.stringify([STEPS, RULE, TABLE]), '文件里换了顺序');
   check(Number(git('rev-list', '--count', 'HEAD').trim()) === n + 1, '一次一个提交');
-  check((await section(RULE).locator('.meta').textContent()).includes('第 5 版'), '只挪位置，版本号不变');
+  check((await section(RULE).locator('.meta').textContent()).includes('第 6 版'), '只挪位置，版本号不变');
   check(await section(TABLE).getByRole('button', { name: '下移' }).isDisabled(), '最后一条不能下移');
   await section(TABLE).getByRole('button', { name: '上移' }).click();
   check(await saved('已把「常用指标」上移'), '有表格的那条也能挪');
@@ -292,7 +319,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   const other2 = await fetch(`${base}/api/items/${RULE}/edit`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${reviewer}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ base_revision: 5, body: '别人又改了一次。' }),
+    body: JSON.stringify({ base_revision: 6, body: '别人又改了一次。' }),
   });
   check(other2.ok, '另一个人改了最后一条');
   const head2 = git('rev-parse', 'HEAD');
@@ -303,7 +330,7 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   for (let i = errors.length - 1; i >= 0; i--) if (errors[i].includes('409')) errors.splice(i, 1);
   await shot('06-page-stale');
   await section(RULE).getByRole('button', { name: '重新打开' }).click();
-  await page.waitForFunction((id) => document.querySelector(`section[data-item="${id}"]`)?.textContent.includes('第 6 版'), RULE);
+  await page.waitForFunction((id) => document.querySelector(`section[data-item="${id}"]`)?.textContent.includes('第 7 版'), RULE);
   check(true, '重新打开是现在的版本');
 
   check(errors.length === 0, `控制台没有报错${errors.length ? '：' + errors.join('；') : ''}`);
