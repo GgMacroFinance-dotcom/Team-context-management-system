@@ -6,6 +6,7 @@ import { EditorState, Plugin } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
 
 import { type Assets, assetsPlugin } from "./assets.ts";
+import { blockHandles } from "./blocks.ts";
 import { editPlugins } from "./commands.ts";
 import { type Mentions, mentionPlugin } from "./mention.ts";
 import { slashPlugin } from "./slash.ts";
@@ -94,7 +95,7 @@ export function editBody(el: HTMLElement, markdown: string, options: EditOptions
     original = "\u0000";
   }
   const view: EditorView = new EditorView(el, {
-    state: EditorState.create({ doc, plugins: [assetsPlugin(options.assets ?? null), mentionPlugin(options.mentions ?? null), slashPlugin(), ...tablePlugins(), ...editPlugins(), taskClick, clipboardPlugin] }),
+    state: EditorState.create({ doc, plugins: [assetsPlugin(options.assets ?? null), mentionPlugin(options.mentions ?? null), slashPlugin(), ...tablePlugins(), ...editPlugins(), blockHandles(), taskClick, clipboardPlugin] }),
     attributes: { class: "tcms-body editing", spellcheck: "false" },
     dispatchTransaction(tr) {
       view.updateState(view.state.apply(tr));
