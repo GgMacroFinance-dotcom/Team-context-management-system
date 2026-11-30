@@ -203,6 +203,9 @@ main > .meta, .item-section .meta { color: var(--muted); font-size: 13px; displa
 .block-handle[hidden], .block-drop-line[hidden] { display: none; }
 .block-dragging .block-handle { cursor: grabbing; }
 .block-drop-line { position: absolute; left: 24px; right: 8px; height: 2px; margin-top: -1px; background: var(--accent); pointer-events: none; }
+/* 触屏：把手按住就拖，不让浏览器拿去滚动；手指点的地方大一些。 */
+.block-handle { touch-action: none; -webkit-touch-callout: none; }
+@media (pointer: coarse) { .block-handle { left: 0; width: 26px; height: 32px; line-height: 32px; } }
 .item-section .actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 .item-section .actions:empty { display: none; }
 .compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin: 10px 0; }
