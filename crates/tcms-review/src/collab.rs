@@ -212,8 +212,10 @@ pub(crate) struct RoomState {
     closing: Option<String>,
     /// 上次存进 PostgreSQL 以后又改了。
     persist_needed: bool,
-    /// PostgreSQL 里存着这一代。
+    /// PostgreSQL 里存着这一代。删掉以前房间不算没事（[`Self::idle`]），不然房间先没了，下一个进来的人从存着的旧内容接着改。
     persisted: bool,
+    /// 正在删存着的（定时任务删完了调 [`Self::persist_done`]）。
+    deleting: bool,
     last_persist: Option<Instant>,
 }
 
@@ -248,6 +250,7 @@ impl RoomState {
             closing: None,
             persist_needed: false,
             persisted: false,
+            deleting: false,
             last_persist: None,
         }
     }
@@ -274,9 +277,9 @@ impl RoomState {
         self.revision
     }
 
-    /// 没人了（或者让大家重新连了），也没有要写的，可以删掉。
+    /// 没人了（或者让大家重新连了），也没有要写的，PostgreSQL 里存着的也删掉了，可以删掉。
     pub(crate) fn idle(&self) -> bool {
-        (self.peers.is_empty() || self.dead) && !self.dirty && !self.saving
+        (self.peers.is_empty() || self.dead) && !self.dirty && !self.saving && !self.persisted
     }
 
     fn send(&self, to: u64, f: Frame) {
@@ -310,7 +313,7 @@ impl RoomState {
         json!({
             "type": "joined", "item": self.item, "revision": self.revision, "title": self.snap.title,
             "body": self.snap.body, "tags": self.snap.tags, "review_by": self.snap.review_by,
-            "seed": seed, "ready": self.ready, "epoch": format!("{:x}", self.epoch),
+            "seed": seed, "ready": self.ready, "epoch": format!("{:x}", self.epoch), "dirty": self.dirty,
             "editors": self.peers.values().map(|p| p.who.name.clone()).collect::<Vec<_>>(),
         })
     }
@@ -521,7 +524,13 @@ impl RoomState {
                     tags: tags.unwrap_or_else(|| self.snap.tags.clone()),
                     review_by: review_by.unwrap_or_else(|| self.snap.review_by.clone()),
                 };
-                let who = self.peers.get(&self.last_editor.unwrap_or(id))?.who.clone();
+                // 最后改的人走了（改到一半点到别处）时，提交者是这次答话的人。
+                let who = self
+                    .last_editor
+                    .and_then(|e| self.peers.get(&e))
+                    .or_else(|| self.peers.get(&id))?
+                    .who
+                    .clone();
                 let job = SaveJob {
                     base_revision: self.revision,
                     old: self.snap.clone(),
@@ -644,11 +653,28 @@ impl RoomState {
                 state,
             }));
         }
-        if self.persisted && !self.saving {
-            self.persisted = false;
+        if self.persisted && !self.saving && !self.deleting {
+            self.deleting = true;
             return Some(Persist::Delete(self.epoch as i64));
         }
         None
+    }
+
+    /// 存、删做完了（`ok` 是有没有出错）。删成了才算 PostgreSQL 里没有了；出错了下次再存、再删。
+    pub(crate) fn persist_done(&mut self, op: &Persist, ok: bool) {
+        match op {
+            Persist::Save(_) => {
+                if !ok {
+                    self.persist_needed = true;
+                }
+            }
+            Persist::Delete(_) => {
+                self.deleting = false;
+                if ok {
+                    self.persisted = false;
+                }
+            }
+        }
     }
 
     /// 定时看一下：停手够久了，问一个人要 Markdown。
@@ -829,14 +855,11 @@ async fn ticker(state: AppState, room: Weak<Mutex<RoomState>>, item: String) {
         };
         {
             let mut g = room.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = r {
+            if let Err(e) = &r {
                 eprintln!("房间（{item}）存进 PostgreSQL 时出错：{e}");
-                // 下次再存。
-                match op {
-                    Some(Persist::Save(_)) => g.persist_needed = true,
-                    Some(Persist::Delete(_)) => g.persisted = true,
-                    None => {}
-                }
+            }
+            if let Some(op) = &op {
+                g.persist_done(op, r.is_ok());
             }
             if !g.persisted {
                 g.send_closes();
@@ -1419,10 +1442,30 @@ mod tests {
         assert!(room.peers.is_empty() && !room.idle());
         let mut c = Client::join(&mut room, 3, "丙");
         assert_eq!(c.last("joined").unwrap()["seed"], false);
+        assert_eq!(
+            c.last("joined").unwrap()["dirty"],
+            true,
+            "进来就知道有没写进去的"
+        );
         assert_eq!(c.text(), "正文！", "接着上一个人没写进去的改");
         room.tick(t0 + ASK_TIMEOUT);
         c.pump(&mut room);
         assert!(c.last("save").is_some());
+        // 最后改的人走了：提交者是答话的人。
+        let job = room
+            .control(
+                3,
+                Control::Content {
+                    sv: c.sv(),
+                    body: "正文！".into(),
+                    title: None,
+                    tags: None,
+                    review_by: None,
+                },
+                t0 + ASK_TIMEOUT,
+            )
+            .expect("要写提交");
+        assert_eq!(job.who.name, "丙");
     }
 
     #[test]
@@ -1705,11 +1748,24 @@ mod tests {
             },
             t0,
         );
-        assert_eq!(
-            room.persist(t0 + IDLE * 3),
-            Some(Persist::Delete(room.epoch as i64))
+        // 人都走了：存着的删掉以前房间还不能扔（不然下一个进来的人从存着的旧内容接着改）。
+        room.leave(1);
+        room.leave(2);
+        assert!(!room.idle());
+        let del = room.persist(t0 + IDLE * 3).unwrap();
+        assert_eq!(del, Persist::Delete(room.epoch as i64));
+        assert!(
+            room.persist(t0 + IDLE * 3).is_none(),
+            "删着的时候不再删一遍"
         );
-        assert!(room.persist(t0 + IDLE * 4).is_none());
+        assert!(!room.idle());
+        // 删的时候出错了：下次再删。
+        room.persist_done(&del, false);
+        assert!(!room.idle());
+        let del = room.persist(t0 + IDLE * 4).unwrap();
+        room.persist_done(&del, true);
+        assert!(room.idle());
+        assert!(room.persist(t0 + IDLE * 5).is_none());
         // 读不出来的不用。
         let bad = CollabRoom {
             state: vec![1, 2, 3],

@@ -623,23 +623,9 @@
   // 正在拖的那一条（文件页里的序号）。
   let dragging = null;
 
-  // 草稿（docs/editor.md E2）：改的时候存在这个浏览器里，关掉、刷新、点到别处再回来还在；保存、放弃时删掉。
-  // 只是这个浏览器里的方便，存不了（无痕窗口、禁了存储）就不存，关页面前浏览器问一句。
-  const DRAFT = "tcms-draft:";
-  const drafts = {
-    get(id) {
-      try { return JSON.parse(localStorage.getItem(DRAFT + id) || "null"); } catch { return null; }
-    },
-    put(id, draft) {
-      try { localStorage.setItem(DRAFT + id, JSON.stringify(draft)); return true; } catch { return false; }
-    },
-    drop(id) {
-      try { localStorage.removeItem(DRAFT + id); } catch { /* 没存过 */ }
-    },
-  };
-  let draftsWork = true;
+  // 关页面前有没写进去的改动时浏览器问一句（加的新条目、“改了再接受”、一起改时还没传到服务端的）。
   window.addEventListener("beforeunload", (ev) => {
-    if (editing && !draftsWork && editing.dirty()) ev.preventDefault();
+    if (editing && editing.dirty()) ev.preventDefault();
   });
   // 和别人一起改时光标的颜色：按名字挑一个，同一个人在哪都一样。
   const CURSOR_COLORS = ["#2f6fdb", "#d9480f", "#2b8a3e", "#ae3ec9", "#c2255c", "#1098ad", "#e67700", "#5f3dc4"];
@@ -901,7 +887,7 @@
     // 改了再接受：提议的正文放进编辑器里改，标题在旁边。
     function startEdit() {
       if (editing) {
-        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一处：先保存或放弃正在改的那条。"));
+        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一处：先改完或放弃正在改的那条。"));
         return;
       }
       const title = h("input", { type: "text", class: "prop-title", value: p.title, "aria-label": "标题" });
@@ -979,8 +965,8 @@
       holder, actions, status);
   }
 
-  // 文件里的一条：平时只读显示；点“改这一条”换成编辑器，旁边是标题、标签、复核日期。保存走 /api/items/{id}/edit，
-  // 带上打开时的版本号。改的时候存草稿，下次打开这一页可以接着改。
+  // 文件里的一条：平时只读显示；点“改这一条”进这一条的房间和别人一起改，旁边是标题、标签、复核日期。
+  // 不用点保存，停手几秒服务端写成一个提交（docs/editor.md E5）。
   function fileSection(d, it, editor, handles, i, page) {
     const body = h("div", { class: "blocks" });
     const status = h("div", { role: "status" });
@@ -1032,116 +1018,17 @@
       }
       setHandle(s);
       actions.replaceChildren(editable
-        ? h("button", { type: "button", class: "secondary", onclick: () => startEdit(null) }, "改这一条")
-        : null, editable
-        ? h("button", { type: "button", class: "secondary", onclick: startCollab }, "和别人一起改")
+        ? h("button", { type: "button", class: "secondary", onclick: startCollab }, "改这一条")
         : null, ...tools());
-      const draft = editable ? drafts.get(it.id) : null;
-      if (draft) {
-        const later = draft.revision !== it.revision
-          ? `；这一条后来又改过（草稿是在第 ${draft.revision} 版上改的，现在是第 ${it.revision} 版），保存时会让你对照`
-          : "";
-        status.replaceChildren(h("div", { class: "note warn draft-note" },
-          `有没保存的草稿（${ago(Date.now() - draft.at)}）${later}。`,
-          h("div", { class: "actions" },
-            h("button", { type: "button", class: "primary", onclick: () => startEdit(draft) }, "接着改"),
-            h("button", { type: "button", class: "secondary", onclick: () => { drafts.drop(it.id); readOnly(); } }, "丢掉草稿"))));
-      }
       unlockAll();
-    }
-
-    // `draft` 不是空的时候从草稿接着改：版本号用草稿的（后来别人改过时保存会停下、让人对照）。
-    function startEdit(draft) {
-      if (editing) {
-        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一处：先保存或放弃正在改的那条。"));
-        return;
-      }
-      const base = draft ? draft.revision : it.revision;
-      const title = h("input", { type: "text", class: "prop-title", value: draft ? draft.title : it.title, "aria-label": "标题" });
-      const tags = h("input", { type: "text", class: "prop-tags", value: (draft ? draft.tags : it.tags).join("、"), placeholder: "用顿号或逗号隔开", "aria-label": "标签" });
-      const review = h("input", { type: "date", class: "prop-review", value: (draft ? draft.review_by : it.review_by) || "", "aria-label": "复核日期" });
-      const state = h("span", { class: "muted small" }, "没有改动");
-      const holder = h("div", { class: "blocks" });
-      // 和这一条现在的样子比，改了哪些。
-      const changes = () => {
-        const c = {};
-        if (title.value.trim() !== it.title) c.title = title.value.trim();
-        if (ed.dirty()) c.body = ed.markdown();
-        const t = splitTags(tags.value);
-        if (t.join("\u0000") !== it.tags.join("\u0000")) c.tags = t;
-        if (review.value !== (it.review_by || "")) c.review_by = review.value;
-        return c;
-      };
-      let timer = null;
-      const changed = () => {
-        const dirty = Object.keys(changes()).length > 0;
-        state.textContent = dirty ? "改了，还没保存" : "没有改动";
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          if (!dirty && !draft) return drafts.drop(it.id);
-          draftsWork = drafts.put(it.id, {
-            revision: base, title: title.value, tags: splitTags(tags.value), review_by: review.value,
-            body: ed.markdown(), at: Date.now(),
-          });
-        }, 300);
-      };
-      const ed = editor.editBody(holder, draft ? draft.body : it.body, { onChange: changed, original: it.body, assets: assetsFor(d.path, status), mentions: mentionsFor() });
-      if (!ed.ok) {
-        status.replaceChildren(h("div", { class: "note err", role: "alert" }, `草稿里有${ed.unsupported.join("、")}，编辑器表示不了。`));
-        return;
-      }
-      [title, tags, review].forEach((el) => el.addEventListener("input", changed));
-      setHandle(ed);
-      editing = { dirty: () => Object.keys(changes()).length > 0, destroy: () => ed.destroy() };
-      body.replaceChildren(h("div", { class: "edit-grid" },
-        holder,
-        h("div", { class: "props" },
-          h("label", {}, "标题", title),
-          h("label", {}, "标签", tags),
-          h("label", {}, "复核日期（空着表示不用复核）", review))));
-      const save = h("button", { type: "button", class: "primary", onclick: () => saveEdit(save) }, "保存");
-      const cancel = h("button", { type: "button", class: "secondary", onclick: () => { clearTimeout(timer); drafts.drop(it.id); readOnly(); } }, "放弃");
-      actions.replaceChildren(save, cancel, state);
-      status.replaceChildren(h("p", { class: "muted small" },
-        "Markdown 的写法直接打就行（### 标题、- 列表、[ ] 待办、> 引用、``` 代码、--- 分隔线、**粗体**），行首打 / 挑块的种类（/bg 是表格，表格里 Tab 跳格、回车到下一行；/tp 插图片、/fj 插附件，也可以直接粘贴、拖进来；打 @ 提到别的条目）。Ctrl/⌘-Z 撤销，Ctrl/⌘-Enter 勾选待办。改的时候草稿存在这个浏览器里；保存会做成上下文仓库里的一个提交，提交者是你。"));
-      if (draft) changed();
-      // 别的条目先不能点“改这一条”，也不能排顺序、加、归档。
-      lockOthers(actions);
-      ed.focus();
-
-      async function saveEdit(btn) {
-        const c = changes();
-        if (!Object.keys(c).length) {
-          status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "没有改动。"));
-          return;
-        }
-        if (c.title === "") {
-          status.replaceChildren(h("div", { class: "note err", role: "alert" }, "标题不能空着。"));
-          return;
-        }
-        btn.disabled = true;
-        status.replaceChildren(h("p", { class: "muted" }, "正在保存…"));
-        try {
-          const r = await api("POST", `/api/items/${enc(it.id)}/edit`, { base_revision: base, ...c });
-          clearTimeout(timer);
-          drafts.drop(it.id);
-          editing = null;
-          await showFile(d.path, `已保存「${c.title ?? it.title}」：第 ${r.revision} 版，提交 ${short(r.commit)}${remoteNote(r.remote)}。`, { id: it.id, revision: r.revision });
-        } catch (e) {
-          btn.disabled = false;
-          if (e.status === 401) return;
-          if (e.body && e.body.code === "stale") return showStale(ed.markdown(), e, base);
-          status.replaceChildren(h("div", { class: "note err", role: "alert" }, e.message));
-        }
-      }
     }
 
     // 和别人一起改（docs/editor.md E5）：进这一条的房间，别人的改动、光标马上看得到；不用点保存，
     // 停手几秒服务端写成一个提交（提交者是最后改的人）。“改完了”是马上写、写好了回到只读。
-    // 不存草稿：没写进去的在服务端的房间里，下一个进来的人接着改。
+    // 不存草稿：没写进去的在服务端的房间里（也存进 PG），下一个进来的人接着改。
     function startCollab() {
       if (editing) {
-        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一处：先保存或放弃正在改的那条。"));
+        status.replaceChildren(h("div", { class: "note warn", role: "alert" }, "一次改一处：先改完或放弃正在改的那条。"));
         return;
       }
       const title = h("input", { type: "text", class: "prop-title", value: it.title, "aria-label": "标题" });
@@ -1285,20 +1172,6 @@
         c.flush();
         setTimeout(() => { if (leaving) go(); }, 15000);
       }
-    }
-
-    // 别人先改了：不覆盖，把现在的和你改的都列出来；编辑器里你改的还在，草稿也还在。
-    async function showStale(text, e, base) {
-      let now = null;
-      try { now = (await api("GET", `/api/items/${enc(it.id)}`)).item; } catch { /* 取不到就只列你改的 */ }
-      status.replaceChildren(
-        h("div", { class: "note err", role: "alert" },
-          `别人先改了这一条（你改的是第 ${base} 版，现在是第 ${e.body.current ?? "?"} 版），这次没有保存。下面是两边的正文，对照着改完，点“重新打开”从现在的版本开始（草稿会丢掉）。`),
-        h("div", { class: "compare" },
-          h("div", {}, h("h3", {}, "现在的"), h("pre", { class: "body" }, now ? now.body || "（空）" : "（取不到）")),
-          h("div", {}, h("h3", {}, "你改的"), h("pre", { class: "body" }, text || "（空）"))),
-        h("div", { class: "actions" },
-          h("button", { type: "button", class: "secondary", onclick: () => { drafts.drop(it.id); editing = null; showFile(d.path); } }, "重新打开")));
     }
 
     readOnly();

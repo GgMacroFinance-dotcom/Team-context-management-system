@@ -274,6 +274,10 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
         ],
       }),
       attributes: { class: "tcms-body editing collab", spellcheck: "false" },
+      // y-prosemirror 把光标之类的变化攒到下一轮事件循环再发给编辑器，那时编辑器可能已经拆了（刚打开就点“改完了”）：拆了的不再更新。
+      dispatchTransaction(this: EditorView, tr) {
+        if (!this.isDestroyed) this.updateState(this.state.apply(tr));
+      },
     });
     options.onMeta?.(metaOf(s.ydoc));
     status({ state: "live", revision, editors });
@@ -365,6 +369,8 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
           if (!ready) status({ state: "waiting", editors });
           else if (s.view) status({ state: "live", revision, editors });
         }
+        // 房间里有没写进去的（别人改到一半走了、服务重启前存着的）：算有要写的，“改完了”会让服务端写。
+        if (m.dirty) s.pending = true;
         // 重连以后别人那里我的光标清掉了：再发一遍。
         s.awareness.setLocalState(s.awareness.getLocalState());
         break;

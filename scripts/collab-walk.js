@@ -1,5 +1,5 @@
 // 两个人同时改一条（docs/editor.md E5 的验收：两个浏览器同时改同一条，都在、git 里提交对）。
-// 王审核、李审核各开一个浏览器，打开同一页，都点“和别人一起改”：
+// 王审核、李审核各开一个浏览器，打开同一页，都点“改这一条”（进这一条的房间一起改）：
 // 同时打字，两边都看到对方打的字和光标；停手几秒写成一个提交，两个人改的都在文件里；
 // 撤销只撤自己的；一个人改标签，另一个人马上看到，点“改完了”马上写；房间外面改了时没改的自动换成新版本，
 // 改了的先不写、列出不同，看过以后覆盖或者丢掉；服务重启（设了 TCMS_DATABASE_URL 时）以后接着写进去。
@@ -76,13 +76,15 @@ async function waitFile(test, what, ms = 15000) {
       async open() {
         await page.goto(`${base}/review#/files/${FILE.split('/').map(encodeURIComponent).join('/')}`);
         await page.reload();
-        await section.getByRole('button', { name: '和别人一起改' }).click();
+        await section.getByRole('button', { name: '改这一条' }).click();
         await page.waitForFunction((id) => document.querySelector(`section[data-item="${id}"] .collab-state`)?.textContent.includes('改了会自动写进去'), MACRO, { timeout: 10000 });
       },
       // 在第一段的最后（或者最前）打字。
       async type(text, where = 'End') {
         await p.editor.locator('p').first().click();
         await page.keyboard.press(where);
+        // 浏览器的选区变化是异步告诉编辑器的：紧接着别人的改动到了，编辑器会按旧的光标放回去，打的字就到了别处。
+        await page.waitForTimeout(100);
         await page.keyboard.type(text);
         const mine = await p.text();
         if (!mine.includes(text)) {
