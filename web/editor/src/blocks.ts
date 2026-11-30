@@ -1,8 +1,9 @@
 // 正文里挪块（docs/editor.md 最后几节）：每块左边一个把手，拖着改块的先后；Alt+Shift+↑↓ 把光标所在的块往上、往下挪。
 //
 // 能互相换先后的是“一组”块：正文最外面一层（段落、标题、整个列表、引用、代码块、表格、分隔线），或者一个列表里的
-// 各项（嵌套的列表也是一组）。拖只在同一组里换先后；要把一项挪进别的列表、挪出列表，还是用 Tab、Shift+Tab 和剪切粘贴。
-// 一组用它的内容从哪开始（`start`）来认：正文是 0，列表是列表开头后面一格。
+// 各项（嵌套的列表也是一组）。一组用它的内容从哪开始（`start`）来认：正文是 0，列表是列表开头后面一格。
+// 正文最外面一层的块只在正文里换先后；列表里的一项能拖进别的列表（嵌套的也行），也能拖到正文里，变回它里面的段落
+// （带着的子列表变成正文里的列表，待办的勾去掉）。一个列表最后一项拖走了，这个列表也去掉。
 //
 // 挪就是一个事务：删掉这一块、插到新位置，撤销一次就回去。一起改时别人正好在这一块里打的字，挪的时候
 // 跟着这一块一起被换成挪之前的样子（Yjs 里是删了再加一块新的）。
@@ -10,10 +11,11 @@
 // 触屏上没有“鼠标停在一块上”，也没有浏览器的拖放：点一下某一块（光标进去），把手出在这一块左边；按住把手拖，
 // 用 pointer 事件跟着手指走，松手的地方跟鼠标一样算空当。
 //
-// `moveChild`、`moveTopBlock`、`moveBlock` 不碰 DOM，在 Node 里测（test/blocks.test.ts）；把手在 `blockHandles` 里。
+// `moveTo`、`moveChild`、`moveTopBlock`、`moveBlock` 不碰 DOM，在 Node 里测（test/blocks.test.ts）；把手在 `blockHandles` 里。
 
 import { NodeSelection, Plugin, PluginKey, TextSelection } from "prosemirror-state";
 import type { Command, EditorState, Transaction } from "prosemirror-state";
+import { Fragment } from "prosemirror-model";
 import type { Node } from "prosemirror-model";
 import type { EditorView } from "prosemirror-view";
 
@@ -58,23 +60,41 @@ export function itemsAt(state: EditorState): Spot[] {
 }
 
 /**
- * 把一组里的第 `from` 块挪到第 `gap` 个空当（0 是最前，块数是最后）。挪不动（原地、越界、这一组不对）时返回 `null`。
- * 挪完光标放进挪过去的那一块开头。
+ * 把 `from` 那一块挪到 `to` 那一组的第 `to.index` 个空当（0 是最前，块数是最后）。挪不动时返回 `null`：
+ * 原地、越界、组不对、正文最外面一层的块往列表里放、一项放进它自己的子列表里。挪完光标放进挪过去的那一块开头。
  */
-export function moveChild(state: EditorState, start: number, from: number, gap: number): Transaction | null {
-  const group = groupAt(state.doc, start);
-  if (!group) return null;
-  const n = group.childCount;
-  if (from < 0 || from >= n || gap < 0 || gap > n || gap === from || gap === from + 1) return null;
-  const node = group.child(from);
-  const at0 = childPos(state.doc, start, from);
-  const target = childPos(state.doc, start, gap);
-  const tr = state.tr.delete(at0, at0 + node.nodeSize);
-  const at = tr.mapping.map(target);
-  tr.insert(at, node);
-  const $in = tr.doc.resolve(Math.min(at + 1, tr.doc.content.size));
-  const sel = node.isTextblock || node.childCount ? TextSelection.near($in) : NodeSelection.create(tr.doc, at);
+export function moveTo(state: EditorState, from: Spot, to: Spot): Transaction | null {
+  const doc = state.doc;
+  const src = groupAt(doc, from.start);
+  const dst = groupAt(doc, to.start);
+  if (!src || !dst) return null;
+  if (from.index < 0 || from.index >= src.childCount || to.index < 0 || to.index > dst.childCount) return null;
+  if (from.start === to.start && (to.index === from.index || to.index === from.index + 1)) return null;
+  const node = src.child(from.index);
+  const isItem = node.type.name === "list_item";
+  // 正文最外面一层的块不往列表里放。
+  if (!isItem && to.start !== 0) return null;
+  const at0 = childPos(doc, from.start, from.index);
+  const target = childPos(doc, to.start, to.index);
+  if (target > at0 && target < at0 + node.nodeSize) return null;
+  // 放进列表还是这一项；放进正文是它里面的块（勾去掉）。
+  const content = isItem && to.start === 0 ? node.content : node;
+  // 这个列表就这一项：整个列表去掉。
+  const [delFrom, delTo] = isItem && src.childCount === 1 ? [from.start - 1, from.start - 1 + src.nodeSize] : [at0, at0 + node.nodeSize];
+  // 先放再删：删的要是正文里唯一的一块，先删会让正文空着（正文至少一块）。
+  const tr = state.tr.insert(target, content);
+  // 删的正好挨着放的地方时，不能把刚放进去的算进来。
+  tr.delete(tr.mapping.map(delFrom, 1), tr.mapping.map(delTo, -1));
+  const pos = tr.mapping.slice(1).map(target, -1);
+  const $in = tr.doc.resolve(Math.min(pos + 1, tr.doc.content.size));
+  const first = content instanceof Fragment ? content.firstChild! : content;
+  const sel = first.isTextblock || first.childCount ? TextSelection.near($in) : NodeSelection.create(tr.doc, pos);
   return tr.setSelection(sel).scrollIntoView();
+}
+
+/** 把一组里的第 `from` 块挪到同一组的第 `gap` 个空当。 */
+export function moveChild(state: EditorState, start: number, from: number, gap: number): Transaction | null {
+  return moveTo(state, { start, index: from }, { start, index: gap });
 }
 
 /** 把正文最外面一层的第 `from` 块挪到第 `gap` 个空当。 */
@@ -154,8 +174,21 @@ function itemAtY(view: EditorView, top: number, y: number): Spot | null {
 }
 
 /**
+ * 拖 `from` 时放到哪：正文最外面一层的块放在正文的空当；列表里的一项放在鼠标所在的最里面那个列表的空当，
+ * 鼠标不在列表上时放在正文的空当（拖出列表）。
+ */
+function targetAt(view: EditorView, from: Spot, y: number): Spot {
+  if (from.start !== 0) {
+    const top = indexAt(view, 0, y);
+    const list = top >= 0 ? itemAtY(view, top, y) : null;
+    if (list) return { start: list.start, index: gapAt(view, list.start, y) };
+  }
+  return { start: 0, index: gapAt(view, 0, y) };
+}
+
+/**
  * 把手：鼠标停在一块上时，这一块左边出现一个“⋮⋮”，按住拖到别的块的上半截、下半截放下。拖的时候有一条线标出放在哪。
- * 停在列表的一项上时，这一项的符号左边再出一个小把手，拖它只在这个列表里换先后。
+ * 停在列表的一项上时，这一项的符号左边再出一个小把手，拖它能放进别的列表、也能拖出列表放到正文里。
  * 触屏上点一下某一块，把手出在光标所在的那一块（和那一项）；按住把手拖（pointer 事件，不走浏览器的拖放）。
  * 把手和那条线放在编辑器外面那层（不在可编辑的区域里），位置用 CSSOM 设（审核页的 CSP 不许 style 属性）。
  */
@@ -221,15 +254,19 @@ export function blockHandles(): Plugin {
         handle.hidden = true;
         itemHandle.hidden = true;
       };
-      const showLine = (spot: Spot, y: number) => {
-        const gap = gapAt(view, spot.start, y);
-        const n = groupAt(view.state.doc, spot.start)?.childCount ?? 0;
-        const at = gap < n ? rectOf({ start: spot.start, index: gap }, "top") : rectOf({ start: spot.start, index: n - 1 }, "bottom");
+      const showLine = (from: Spot, y: number) => {
+        const to = targetAt(view, from, y);
+        const n = groupAt(view.state.doc, to.start)?.childCount ?? 0;
+        const at = !moveTo(view.state, from, to)
+          ? null
+          : to.index < n
+            ? rectOf(to, "top")
+            : rectOf({ start: to.start, index: n - 1 }, "bottom");
         line.hidden = !at;
         if (!at) return;
         line.style.top = `${at.y}px`;
-        // 列表里的一项：线从这个列表的项开始画。
-        line.style.left = spot.start === 0 ? "" : `${at.x}px`;
+        // 放进列表：线从这个列表的项开始画。
+        line.style.left = to.start === 0 ? "" : `${at.x}px`;
       };
       const spotOf = (el: EventTarget | null): Spot | null =>
         el === itemHandle ? item : current >= 0 ? { start: 0, index: current } : null;
@@ -277,8 +314,8 @@ export function blockHandles(): Plugin {
       };
       const onHandleUp = (e: PointerEvent) => {
         if (e.pointerId !== touchPointer || !dragFrom) return;
-        const { start, index } = dragFrom;
-        const tr = moveChild(view.state, start, index, gapAt(view, start, e.clientY));
+        const from = dragFrom;
+        const tr = moveTo(view.state, from, targetAt(view, from, e.clientY));
         endDrag();
         if (tr) view.dispatch(tr);
         view.focus();
@@ -350,9 +387,9 @@ export function blockHandles(): Plugin {
       // 放下：是从把手拖来的就挪这一块（这一项）；别的（拖文字、图片、文件）照 ProseMirror 和别的插件原来的做法。
       handleDrop(view, event) {
         if (dragFrom === null) return false;
-        const { start, index } = dragFrom;
+        const from = dragFrom;
         dragFrom = null;
-        const tr = moveChild(view.state, start, index, gapAt(view, start, (event as DragEvent).clientY));
+        const tr = moveTo(view.state, from, targetAt(view, from, (event as DragEvent).clientY));
         if (tr) view.dispatch(tr);
         view.focus();
         return true;

@@ -1,7 +1,7 @@
 // 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条（进这一条的房间，“改完了”写成提交）、
 // 用 Markdown 快捷输入加块、勾待办、撤销；没改就“改完了”不提交；房间外面先改了时停下、列出不同；粘贴网页、代码编辑器里的 Markdown、
 // 纯文本，复制出来是 Markdown；表格（加行、跳格、对齐）；斜杠菜单、编辑时改标题、类型、标签、负责人；改到一半点到别处，回来接着改；
-// 正文里拖把手挪块、列表里拖一项（鼠标、手指）、Alt+Shift+↑ 挪块；整页：上移下移、加一条、归档，别人先改了时整页停下。两个人一起改见 scripts/collab-walk.js。
+// 正文里拖把手挪块、列表里拖一项、拖进拖出列表（鼠标、手指）、Alt+Shift+↑ 挪块；整页：上移下移、加一条、归档，别人先改了时整页停下。两个人一起改见 scripts/collab-walk.js。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/editor-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -267,6 +267,8 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
     const hy = box.y + box.height / 2;
     await touchAt('touchStart', hx, hy);
     for (let i = 1; i <= 8; i++) await touchAt('touchMove', hx, hy + (y - hy) * i / 8);
+    // 浏览器把触摸攒到下一帧才发 pointermove：等一下再看那条线。
+    await page.waitForTimeout(100);
     const shown = await section(RULE).locator('.block-drop-line:not([hidden])').count() === 1;
     await touchAt('touchEnd');
     return shown;
@@ -302,9 +304,36 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   const l2b = await li(1).boundingBox();
   check(await touchDrag(ib2, l2b.y + l2b.height * 0.75), '手指拖一项也有那条线');
   check(JSON.stringify(await lis()) === JSON.stringify(['春节月', '有调整']), `手指拖回第二项：${await lis()}`);
+
+  // 拖进别的列表、拖出列表：手指把子列表里的“写明是哪一版”拖到外面那层（春节那项的下半截）；鼠标再把它拖到引用的上沿，变回段落。
+  const nested = li(1).locator(':scope > ul > li > p');
+  const nb = await nested.boundingBox();
+  await page.touchscreen.tap(nb.x + 30, nb.y + nb.height / 2);
+  await page.waitForTimeout(100);
+  const ib3 = await itemHandle.boundingBox();
+  check(Math.abs(ib3.y - nb.y) < 12, '点一下子列表里那一项，小把手出在它左边');
+  const l0 = await li(0).boundingBox();
+  check(await touchDrag(ib3, l0.y + l0.height * 0.75), '手指拖进外面那层列表时有那条线');
+  check(JSON.stringify(await lis()) === JSON.stringify(['春节月', '写明是', '有调整']), `拖进外面那层列表：${await lis()}`);
+  check(await li(2).locator('ul').count() === 0, '子列表空了就去掉');
+  await li(1).locator(':scope > p').click();
+  await li(1).locator(':scope > p').hover();
+  await itemHandle.waitFor();
+  const ib4 = await itemHandle.boundingBox();
+  const bq2 = await editor(RULE).locator(':scope > blockquote').first().boundingBox();
+  await page.mouse.move(ib4.x + ib4.width / 2, ib4.y + ib4.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(ib4.x + ib4.width / 2, ib4.y + ib4.height / 2 + 5, { steps: 5 });
+  await page.mouse.move(bq2.x + 40, bq2.y + 2, { steps: 10 });
+  check(await section(RULE).locator('.block-drop-line:not([hidden])').count() === 1, '拖出列表时有那条线');
+  await page.mouse.up();
+  check(JSON.stringify(await lis()) === JSON.stringify(['春节月', '有调整']), `拖出列表后列表里剩两项：${await lis()}`);
+  const tops5 = await editor(RULE).evaluate((el) => [...el.children].slice(0, 5).map((c) => c.tagName + ':' + c.textContent.slice(0, 3)));
+  check(JSON.stringify(tops5) === JSON.stringify(['H3:例外', 'P:同比按', 'UL:春节月', 'P:写明是', 'BLOCKQUOTE:来源：']), `拖出列表变回段落：${tops5}`);
   await shot('04b-move-block');
   check(await done(RULE, '已写进去「同比和环比怎么算」：第 6 版'), '挪完写成第 6 版');
   check(fileText().includes('### 例外\n\n同比按**上年同月**算，*不用*环比折算。\n\n- 春节月份看 1、2 月合计'), '文件里块的先后跟着变了');
+  check(/- 有调整的序列用调整后的\n\n写明是哪一版\n\n> 来源/.test(fileText()), `文件里拖出列表的那一项是段落：${fileText().slice(fileText().indexOf('- 有调整'), fileText().indexOf('> 来源'))}`);
   check(await section(RULE).locator('.block-handle').count() === 0, '只读时没有把手');
 
   // 改到一半点到别处：改的留在服务端的房间里，页面上写明；回来再点“改这一条”接着改。
