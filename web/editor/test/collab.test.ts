@@ -6,7 +6,7 @@ import { test } from "node:test";
 import * as Y from "yjs";
 import { yXmlFragmentToProseMirrorRootNode, prosemirrorToYXmlFragment } from "y-prosemirror";
 
-import { FRAGMENT, fragmentMarkdown, metaOf, seed } from "../src/collab.ts";
+import { FRAGMENT, contentMeta, fragmentMarkdown, metaOf, seed } from "../src/collab.ts";
 import { normalize, toDoc } from "../src/markdown.ts";
 import { schema } from "../src/schema.ts";
 
@@ -22,21 +22,27 @@ const SAMPLES = [
 test("播种以后转回 Markdown 和原文一样（规范写法）", () => {
   for (const md of SAMPLES) {
     const ydoc = new Y.Doc();
-    seed(ydoc, md, { title: "t", tags: [], review_by: "" });
+    seed(ydoc, md, { title: "t", tags: [], review_by: "", kind: "fact", owner: "" });
     assert.equal(fragmentMarkdown(ydoc), normalize(md), md);
   }
 });
 
-test("属性放在 meta 里", () => {
+test("属性放在 meta 里（类型、负责人也在）", () => {
   const ydoc = new Y.Doc();
-  seed(ydoc, "x", { title: "同比怎么算", tags: ["口径", "数据"], review_by: "2027-01-01" });
-  assert.deepEqual(metaOf(ydoc), { title: "同比怎么算", tags: ["口径", "数据"], review_by: "2027-01-01" });
-  assert.deepEqual(metaOf(new Y.Doc()), { title: "", tags: [], review_by: "" });
+  const meta = { title: "同比怎么算", tags: ["口径", "数据"], review_by: "2027-01-01", kind: "rule", owner: "研究部" };
+  seed(ydoc, "x", meta);
+  assert.deepEqual(metaOf(ydoc), meta);
+  assert.deepEqual(contentMeta(ydoc), meta);
+  assert.deepEqual(metaOf(new Y.Doc()), { title: "", tags: [], review_by: "", kind: "", owner: "" });
+  // 之前播的种里没有类型、负责人：回答 save 时不带，服务端照旧。
+  const old = new Y.Doc();
+  old.getMap("meta").set("title", "t");
+  assert.deepEqual(contentMeta(old), { title: "t", tags: [], review_by: "" });
 });
 
 test("两个人各改一处，互相同步以后两边一样，两处改动都在", () => {
   const a = new Y.Doc();
-  seed(a, "第一段。\n\n第二段。", { title: "t", tags: [], review_by: "" });
+  seed(a, "第一段。\n\n第二段。", { title: "t", tags: [], review_by: "", kind: "fact", owner: "" });
   const b = new Y.Doc();
   Y.applyUpdate(b, Y.encodeStateAsUpdate(a));
   // 各自在编辑器里改（这里直接改 ProseMirror 文档再写回 Yjs）。

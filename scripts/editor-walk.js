@@ -1,6 +1,6 @@
 // 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条（进这一条的房间，“改完了”写成提交）、
 // 用 Markdown 快捷输入加块、勾待办、撤销；没改就“改完了”不提交；房间外面先改了时停下、列出不同；粘贴网页、代码编辑器里的 Markdown、
-// 纯文本，复制出来是 Markdown；表格（加行、跳格、对齐）；斜杠菜单、编辑时改标题和标签；改到一半点到别处，回来接着改；
+// 纯文本，复制出来是 Markdown；表格（加行、跳格、对齐）；斜杠菜单、编辑时改标题、类型、标签、负责人；改到一半点到别处，回来接着改；
 // 整页：上移下移、加一条、归档，别人先改了时整页停下。两个人一起改见 scripts/collab-walk.js。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
@@ -218,10 +218,14 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   check(await editor(RULE).locator('li[data-checked=false]', { hasText: '斜杠菜单加的待办' }).count() === 1, '斜杠菜单把段落变成待办');
   await section(RULE).locator('.prop-title').fill('同比和环比怎么算');
   await section(RULE).locator('.prop-tags').fill('口径、同比');
+  check(await section(RULE).locator('.prop-kind').inputValue() === 'rule', '边栏里是现在的类型');
+  await section(RULE).locator('.prop-kind').selectOption('decision');
+  await section(RULE).locator('.prop-owner').fill('研究部 张三');
   check(await done(RULE, '已写进去「同比和环比怎么算」：第 5 版'), '标题、标签和正文一起写成第 5 版');
   const props = fileText();
   check(props.includes('## 同比和环比怎么算') && props.includes('- [ ] 斜杠菜单加的待办'), '文件里标题改了、待办在');
-  check(/<!-- ctx id=ctx_01JDX4M6Q8EEEEEEEEEEEEEEEE[^>]*tags="口径, 同比"/.test(props), '文件里标签改了');
+  check(/<!-- ctx id=ctx_01JDX4M6Q8EEEEEEEEEEEEEEEE kind=decision tags="口径, 同比" owner="研究部 张三"/.test(props), '文件里标签、类型、负责人改了');
+  check((await section(RULE).locator('.meta').textContent()).includes('负责人 研究部 张三'), '页面上显示负责人');
 
   // 改到一半点到别处：改的留在服务端的房间里，页面上写明；回来再点“改这一条”接着改。
   await open(STEPS);

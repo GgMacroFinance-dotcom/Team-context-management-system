@@ -40,6 +40,10 @@ export interface Meta {
   tags: string[];
   /** 空字符串是不用复核。 */
   review_by: string;
+  /** 类型：`rule`、`fact` 等。 */
+  kind: string;
+  /** 负责人，空字符串是不写。 */
+  owner: string;
 }
 
 /** 房间现在怎么样（审核页拿来写状态）。 */
@@ -114,6 +118,8 @@ export function seed(ydoc: Y.Doc, markdown: string, meta: Meta) {
     m.set("title", meta.title);
     m.set("tags", meta.tags);
     m.set("review_by", meta.review_by);
+    m.set("kind", meta.kind);
+    m.set("owner", meta.owner);
   });
 }
 
@@ -129,7 +135,18 @@ export function metaOf(ydoc: Y.Doc): Meta {
     title: String(m.get("title") ?? ""),
     tags: Array.isArray(tags) ? tags.map(String) : [],
     review_by: String(m.get("review_by") ?? ""),
+    kind: String(m.get("kind") ?? ""),
+    owner: String(m.get("owner") ?? ""),
   };
+}
+
+/** 回答 `save` 时带的属性。之前播的种里没有类型、负责人（房间存在 PostgreSQL 里，服务重启以后接着用）：没有的不带，服务端照旧。 */
+export function contentMeta(ydoc: Y.Doc): Partial<Meta> {
+  const m = ydoc.getMap(META);
+  const meta: Partial<Meta> = metaOf(ydoc);
+  if (!m.has("kind")) delete meta.kind;
+  if (!m.has("owner")) delete meta.owner;
+  return meta;
 }
 
 /** 别人的光标：带名字的竖线。
@@ -353,6 +370,8 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
               title: String(m.title ?? ""),
               tags: (m.tags as string[]) ?? [],
               review_by: String(m.review_by ?? ""),
+              kind: String(m.kind ?? ""),
+              owner: String(m.owner ?? ""),
             });
           }
           s.epoch = epoch;
@@ -381,7 +400,7 @@ export function collabBody(el: HTMLElement, options: CollabOptions): Collab {
         if (synced) open();
         break;
       case "save":
-        json({ type: "content", sv: hex(Y.encodeStateVector(s.ydoc)), body: fragmentMarkdown(s.ydoc), ...metaOf(s.ydoc) });
+        json({ type: "content", sv: hex(Y.encodeStateVector(s.ydoc)), body: fragmentMarkdown(s.ydoc), ...contentMeta(s.ydoc) });
         break;
       case "saved":
         revision = Number(m.revision);

@@ -1,11 +1,11 @@
-//! 人在审核页里改单条的纯文本（`docs/spec.md` 6.4）：标题、正文、标签、复核日期。
+//! 人在审核页里改单条（`docs/spec.md` 6.4）：标题、正文、类型、标签、负责人、复核日期。
 //!
 //! 和批准提议排在同一个提交队列里，步骤也一样：配了远端时先拉 → 把索引带到 HEAD → 看版本号有没有变 → 改文件 →
 //! 提交（HEAD 没变才提交）→ 索引 → 配了远端时推上去。
-//! 这是人写的修改，可以改规则；不过脱敏（人自己负责）。类型、范围不在这里改。
+//! 这是人写的修改，可以改规则、改类型；不过脱敏（人自己负责）。范围不在这里改（换范围是晋升）。
 
 use tcms_core::edit::{Edit, ItemText, apply};
-use tcms_core::{ItemId, normalize_body, normalize_title, parse_file, valid_date};
+use tcms_core::{ItemId, Kind, normalize_body, normalize_title, parse_file, valid_date};
 use tcms_git::{Author, ContextRepo, FileEdit, Remote};
 use tcms_store::Store;
 
@@ -20,6 +20,10 @@ pub struct ItemEdit {
     pub tags: Option<Vec<String>>,
     /// `Some("")` 表示去掉复核日期。
     pub review_by: Option<String>,
+    /// 类型（`rule`、`fact` 等，见 [`Kind`]）。
+    pub kind: Option<String>,
+    /// 负责人。`Some("")` 表示不写负责人（文件开头有默认的负责人时，写成空的盖掉它）。
+    pub owner: Option<String>,
 }
 
 /// 谁改的、用谁的名字提交、提交以后推到哪里。
@@ -150,6 +154,18 @@ pub(crate) fn apply_change(text: &mut ItemText, change: &ItemEdit) -> Result<(),
             d if valid_date(d) => Some(d.to_owned()),
             d => return Err(WriteError::Invalid(format!("复核日期不是 YYYY-MM-DD：{d}"))),
         };
+    }
+    if let Some(k) = &change.kind {
+        text.kind = k.trim().parse::<Kind>().map_err(WriteError::Invalid)?;
+    }
+    if let Some(o) = &change.owner {
+        let o = o.trim();
+        if o.contains(['\n', '\r']) || o.contains("--") {
+            return Err(WriteError::Invalid(
+                "负责人里不能有换行、连着的两个减号".to_owned(),
+            ));
+        }
+        text.owner = (!o.is_empty()).then(|| o.to_owned());
     }
     if text.title.is_empty() {
         return Err(WriteError::Invalid("标题不能是空的".to_owned()));

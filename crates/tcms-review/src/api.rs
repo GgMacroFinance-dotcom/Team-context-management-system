@@ -635,6 +635,8 @@ pub(crate) struct EditBody {
     body: Option<String>,
     tags: Option<Vec<String>>,
     review_by: Option<String>,
+    kind: Option<String>,
+    owner: Option<String>,
 }
 
 pub(crate) async fn edit(
@@ -649,6 +651,8 @@ pub(crate) async fn edit(
         body: b.body,
         tags: b.tags,
         review_by: b.review_by,
+        kind: b.kind,
+        owner: b.owner,
     };
     let author = author_for(&state, &who);
     state
@@ -775,7 +779,7 @@ async fn file_proposals(
 }
 
 /// 整页保存时文件里的一条。有 `id` 的是原有的（要带 `base_revision`），没有的是新加的。
-/// 改的字段和 `/api/items/{id}/edit` 一样，不给的不动；`kind` 只用于新加的。
+/// 改的字段和 `/api/items/{id}/edit` 一样，不给的不动；新加的没给 `kind` 时用文件开头的默认值。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PageItemBody {
@@ -786,6 +790,7 @@ pub(crate) struct PageItemBody {
     body: Option<String>,
     tags: Option<Vec<String>>,
     review_by: Option<String>,
+    owner: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -816,20 +821,17 @@ pub(crate) async fn save_file(
     let invalid = |m: String| ApiError::new(StatusCode::BAD_REQUEST, "invalid", m);
     let mut items = Vec::with_capacity(b.items.len());
     for (n, it) in b.items.into_iter().enumerate() {
-        let change = ItemEdit {
+        let mut change = ItemEdit {
             title: it.title,
             body: it.body,
             tags: it.tags,
             review_by: it.review_by,
+            kind: None,
+            owner: it.owner,
         };
         items.push(match (it.id, it.base_revision) {
             (Some(id), Some(base_revision)) => {
-                if it.kind.is_some() {
-                    return Err(invalid(format!(
-                        "第 {} 条：原有条目的类型不在这里改",
-                        n + 1
-                    )));
-                }
+                change.kind = it.kind;
                 PageItem::Existing {
                     id,
                     base_revision,
