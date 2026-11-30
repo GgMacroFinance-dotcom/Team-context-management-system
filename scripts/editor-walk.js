@@ -1,7 +1,7 @@
 // 在浏览器里把编辑器点一遍（docs/editor.md E1 的验收）：打开整个文件、改一条（进这一条的房间，“改完了”写成提交）、
 // 用 Markdown 快捷输入加块、勾待办、撤销；没改就“改完了”不提交；房间外面先改了时停下、列出不同；粘贴网页、代码编辑器里的 Markdown、
 // 纯文本，复制出来是 Markdown；表格（加行、跳格、对齐）；斜杠菜单、编辑时改标题、类型、标签、负责人；改到一半点到别处，回来接着改；
-// 正文里拖把手挪块、Alt+Shift+↑ 挪块；整页：上移下移、加一条、归档，别人先改了时整页停下。两个人一起改见 scripts/collab-walk.js。
+// 正文里拖把手挪块（鼠标、手指）、Alt+Shift+↑↓ 挪块；整页：上移下移、加一条、归档，别人先改了时整页停下。两个人一起改见 scripts/collab-walk.js。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/editor-walk.js http://127.0.0.1:7351 tcms-demo [截图目录]
@@ -25,7 +25,8 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
 
 (async () => {
   const browser = await chromium.launch();
-  const page = await browser.newPage({ viewport: { width: 1000, height: 1000 } });
+  // hasTouch：挪块那一步也用手指拖一次。
+  const page = await browser.newPage({ viewport: { width: 1000, height: 1000 }, hasTouch: true });
   const errors = [];
   page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
   page.on('pageerror', (e) => { errors.push(String(e)); log('ERR after', lastCheck, e.stack); });
@@ -249,6 +250,24 @@ const fileText = () => fs.readFileSync(path.join(repo, FILE), 'utf8');
   check(JSON.stringify(await tops()) === JSON.stringify(['H3:例外', 'UL:春节月', 'P:同比按', 'BLOCKQUOTE:来源：']), `拖到引用前面：${await tops()}`);
   await page.keyboard.press('Alt+Shift+ArrowUp');
   check(JSON.stringify(await tops()) === JSON.stringify(['H3:例外', 'P:同比按', 'UL:春节月', 'BLOCKQUOTE:来源：']), `Alt+Shift+↑ 往上挪一块：${await tops()}`);
+  // 触屏：点一下列表，把手出在列表左边；手指按住把手拖到“同比按…”那段的上半截（CDP 发触摸，浏览器里是 pointerType=touch）。
+  const ul = editor(RULE).locator(':scope > ul').first();
+  const ub = await ul.boundingBox();
+  await page.touchscreen.tap(ub.x + 60, ub.y + ub.height / 2);
+  await page.waitForTimeout(100);
+  const tb = await handle.boundingBox();
+  check(tb && Math.abs(tb.y - ub.y) < 12, '点一下列表，把手出在列表左边');
+  const pb = await editor(RULE).locator(':scope > p').first().boundingBox();
+  const cdp = await page.context().newCDPSession(page);
+  const touchAt = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] });
+  const hx = tb.x + tb.width / 2;
+  await touchAt('touchStart', hx, tb.y + tb.height / 2);
+  for (let i = 1; i <= 8; i++) await touchAt('touchMove', hx, tb.y + tb.height / 2 + ((pb.y + 2) - (tb.y + tb.height / 2)) * i / 8);
+  check(await section(RULE).locator('.block-drop-line:not([hidden])').count() === 1, '手指拖的时候也有那条线');
+  await touchAt('touchEnd');
+  check(JSON.stringify(await tops()) === JSON.stringify(['H3:例外', 'UL:春节月', 'P:同比按', 'BLOCKQUOTE:来源：']), `手指拖到那段前面：${await tops()}`);
+  await page.keyboard.press('Alt+Shift+ArrowDown');
+  check(JSON.stringify(await tops()) === JSON.stringify(['H3:例外', 'P:同比按', 'UL:春节月', 'BLOCKQUOTE:来源：']), `Alt+Shift+↓ 往下挪一块：${await tops()}`);
   await shot('04b-move-block');
   check(await done(RULE, '已写进去「同比和环比怎么算」：第 6 版'), '挪完写成第 6 版');
   check(fileText().includes('### 例外\n\n同比按**上年同月**算，*不用*环比折算。\n\n- 春节月份看 1、2 月合计'), '文件里块的先后跟着变了');

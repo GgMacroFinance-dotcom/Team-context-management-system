@@ -4,6 +4,9 @@
 // 剪切粘贴。挪就是一个事务：删掉这一块、插到新位置，撤销一次就回去。一起改时别人正好在这一块里打的字，挪的时候
 // 跟着这一块一起被换成挪之前的样子（Yjs 里是删了再加一块新的）。
 //
+// 触屏上没有“鼠标停在一块上”，也没有浏览器的拖放：点一下某一块（光标进去），把手出在这一块左边；按住把手拖，
+// 用 pointer 事件跟着手指走，松手的地方跟鼠标一样算空当。
+//
 // `moveTopBlock`、`moveBlock` 不碰 DOM，在 Node 里测（test/blocks.test.ts）；把手在 `blockHandles` 里。
 
 import { NodeSelection, Plugin, PluginKey, TextSelection } from "prosemirror-state";
@@ -79,6 +82,7 @@ function gapAt(view: EditorView, y: number): number {
 
 /**
  * 把手：鼠标停在一块上时，这一块左边出现一个“⋮⋮”，按住拖到别的块的上半截、下半截放下。拖的时候有一条线标出放在哪。
+ * 触屏上点一下某一块，把手出在光标所在的那一块；按住把手拖（pointer 事件，不走浏览器的拖放）。
  * 把手和那条线放在编辑器外面那层（不在可编辑的区域里），位置用 CSSOM 设（审核页的 CSP 不许 style 属性）。
  */
 export function blockHandles(): Plugin {
@@ -103,6 +107,10 @@ export function blockHandles(): Plugin {
       line.hidden = true;
       holder.append(handle, line);
       let current = -1;
+      // 最近一次按下是手指（或笔）：把手跟着光标所在的块，不跟鼠标。
+      let touch = false;
+      // 正在用手指拖：按下把手的那个 pointer。
+      let touchPointer: number | null = null;
 
       const top = (i: number, where: "top" | "bottom") => {
         const offset = gapPos(view.state, i);
@@ -122,14 +130,67 @@ export function blockHandles(): Plugin {
         handle.hidden = false;
         handle.style.top = `${y}px`;
       };
+      const showLine = (y: number) => {
+        const gap = gapAt(view, y);
+        const n = view.state.doc.childCount;
+        const at = gap < n ? top(gap, "top") : top(n - 1, "bottom");
+        line.hidden = at === null;
+        if (at !== null) line.style.top = `${at}px`;
+      };
       const onMove = (e: MouseEvent) => {
-        if (dragFrom !== null || !view.editable) return;
+        if (dragFrom !== null || !view.editable || touch) return;
         show(blockAt(view, e.clientY));
+      };
+      const onPointerDown = (e: PointerEvent) => {
+        touch = e.pointerType !== "mouse";
+      };
+      const onBlur = () => {
+        if (touch && dragFrom === null) handle.hidden = true;
+      };
+      // 手指按住把手：按下就开始拖（把手只有拖这一个用处，不用等长按）。
+      const onHandleDown = (e: PointerEvent) => {
+        if (e.pointerType === "mouse" || current < 0 || !view.editable) return;
+        e.preventDefault();
+        touch = true;
+        touchPointer = e.pointerId;
+        dragFrom = current;
+        handle.setPointerCapture(e.pointerId);
+        holder.classList.add("block-dragging");
+      };
+      const onHandleMove = (e: PointerEvent) => {
+        if (e.pointerId !== touchPointer) return;
+        e.preventDefault();
+        // 拖到窗口上下边上时往那边滚，长的正文也能拖过去。
+        const edge = 40;
+        if (e.clientY < edge) window.scrollBy(0, -12);
+        else if (e.clientY > window.innerHeight - edge) window.scrollBy(0, 12);
+        showLine(e.clientY);
+      };
+      const endTouch = () => {
+        touchPointer = null;
+        dragFrom = null;
+        line.hidden = true;
+        holder.classList.remove("block-dragging");
+      };
+      const onHandleUp = (e: PointerEvent) => {
+        if (e.pointerId !== touchPointer || dragFrom === null) return;
+        const tr = moveTopBlock(view.state, dragFrom, gapAt(view, e.clientY));
+        endTouch();
+        if (tr) view.dispatch(tr);
+        view.focus();
+      };
+      const onHandleCancel = (e: PointerEvent) => {
+        if (e.pointerId === touchPointer) endTouch();
       };
       const onLeave = (e: MouseEvent) => {
         if (dragFrom === null && !holder.contains(e.relatedTarget as Node | null)) handle.hidden = true;
       };
       const onDragStart = (e: DragEvent) => {
+        // 手指拖的时候，有的浏览器长按会再起一次浏览器的拖放：不要。
+        if (touchPointer !== null) {
+          e.preventDefault();
+          return;
+        }
         if (current < 0 || !e.dataTransfer) return;
         dragFrom = current;
         const dom = view.nodeDOM(gapPos(view.state, current));
@@ -146,26 +207,33 @@ export function blockHandles(): Plugin {
       const onDragOver = (e: DragEvent) => {
         if (dragFrom === null) return;
         e.preventDefault();
-        const gap = gapAt(view, e.clientY);
-        const n = view.state.doc.childCount;
-        const y = gap < n ? top(gap, "top") : top(n - 1, "bottom");
-        line.hidden = y === null;
-        if (y !== null) line.style.top = `${y}px`;
+        showLine(e.clientY);
       };
       view.dom.addEventListener("mousemove", onMove);
       holder.addEventListener("mouseleave", onLeave);
       handle.addEventListener("dragstart", onDragStart);
       handle.addEventListener("dragend", onDragEnd);
       view.dom.addEventListener("dragover", onDragOver);
+      view.dom.addEventListener("pointerdown", onPointerDown, true);
+      view.dom.addEventListener("blur", onBlur);
+      handle.addEventListener("pointerdown", onHandleDown);
+      handle.addEventListener("pointermove", onHandleMove);
+      handle.addEventListener("pointerup", onHandleUp);
+      handle.addEventListener("pointercancel", onHandleCancel);
       return {
         update() {
+          if (dragFrom !== null) return;
+          // 触屏：把手跟着光标所在的块。
+          if (touch && view.editable && view.hasFocus()) show(topIndex(view.state));
           // 内容变了（别人改的、挪完了）：把手跟着这一块。
-          if (!handle.hidden) show(Math.min(current, view.state.doc.childCount - 1));
+          else if (!handle.hidden) show(Math.min(current, view.state.doc.childCount - 1));
         },
         destroy() {
           view.dom.removeEventListener("mousemove", onMove);
           holder.removeEventListener("mouseleave", onLeave);
           view.dom.removeEventListener("dragover", onDragOver);
+          view.dom.removeEventListener("pointerdown", onPointerDown, true);
+          view.dom.removeEventListener("blur", onBlur);
           handle.remove();
           line.remove();
           holder.classList.remove("block-handles", "block-dragging");
