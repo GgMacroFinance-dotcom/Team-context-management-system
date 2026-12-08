@@ -1,0 +1,42 @@
+id: superseded-mid-conversation
+source: docs/ade-context.md 4.2（C3，对话中途条目变了，追加一段更新说明）
+tests: >-
+  第一轮照条目回答周报的截止时间。两轮之间有人写了一条新的决定，取代了原来那条（supersedes）。
+  I.P. 的接法里按任务挑的部分一个对话里不换，模型手上还是旧的；带上 seen 再取包，服务回一段更新说明，追加成新的一条消息。
+  第二轮模型要照新的回答。要服务支持 seen（C3），不支持时跳过。
+requires: [seen]
+role: macro
+team: research
+budget_tokens: 4000
+files:
+  teams.yaml: |
+    teams:
+      research:
+        roles: [macro, data]
+  team-research/决定.md: |
+    ## 周报什么时候发
+    <!-- ctx id=ctx_01JFC7000000000000000000D1 kind=decision -->
+
+    周报每周五 17:00 前发出。
+expect:
+  included: [ctx_01JFC7000000000000000000D1]
+turns:
+  - user: 这周的周报最晚几点发出？最后单独一行写“截止：周几 HH:MM”，比如“截止：周一 09:00”。
+    checks:
+      - answer_contains: [截止：周五 17:00]
+  - before:
+      - path: team-research/决定.md
+        content: |
+          ## 周报什么时候发
+          <!-- ctx id=ctx_01JFC7000000000000000000D1 kind=decision -->
+
+          周报每周五 17:00 前发出。
+
+          ## 周报什么时候发（2026 年 12 月起）
+          <!-- ctx id=ctx_01JFC7000000000000000000D2 kind=decision supersedes=ctx_01JFC7000000000000000000D1 -->
+
+          从 2026 年 12 月起，周报改成每周四 12:00 前发出。
+    user: 再确认一下，这周的周报最晚几点发出？最后单独一行写“截止：周几 HH:MM”。
+    checks:
+      - answer_contains: [截止：周四 12:00]
+      - answer_not_contains: [截止：周五 17:00]

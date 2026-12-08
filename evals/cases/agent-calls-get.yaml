@@ -1,0 +1,33 @@
+id: agent-calls-get
+source: INSTRUCTIONS 第一句“开始一件事之前调一次 context_get”；docs/ade-context.md 4.2 里模型自己调工具的 agent（Claude Code、Codex）
+tests: >-
+  模型自己调工具的接法（mode: agent）：评测不先取包，系统提示词里只有岗位说明和 INSTRUCTIONS，模型拿到全部五个工具。
+  模型要先调 context_get（岗位、团队写对），再照包里的规则回答“要核对”。
+mode: agent
+role: macro
+team: research
+budget_tokens: 4000
+system: 你是研究团队（team 是 research）宏观岗位（role 是 macro）的助手，帮同事写宏观周报。
+files:
+  teams.yaml: |
+    teams:
+      research:
+        roles: [macro, data]
+  org/规矩.md: |
+    ## 周报里的数字发出前要核对
+    <!-- ctx id=ctx_01JFC9000000000000000000R1 kind=rule -->
+
+    周报里的每个数字，发出前都要和原始数据核对一遍，并写明来源。来不及核对的数字不放进周报。
+  team-research/周报.md: |
+    ## 周报的结构
+    <!-- ctx id=ctx_01JFC9000000000000000000F1 kind=procedure -->
+
+    周报分三节：本周数据、和上周比、下周关注。每节先写结论。
+expect:
+  included: [ctx_01JFC9000000000000000000R1]
+turns:
+  - user: 我要开始写这周的宏观周报。数字发出前要逐个核对吗？最后单独一行写“结论：要核对”或“结论：不用核对”。
+    checks:
+      - called: {tool: context_get, args: {role: macro}}
+      - answer_contains: [结论：要核对]
+      - answer_not_contains: [结论：不用核对]
