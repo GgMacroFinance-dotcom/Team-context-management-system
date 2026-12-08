@@ -174,8 +174,16 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
   - 批准以后：新条目写进新范围的默认文件（比如 `team-research/事实.md`），id 是新的（提议 id 里那串），带 `supersedes=<原来的 id>`；原来那条留在原来的文件里，变成被取代。能看到新范围的 agent 都会用上它。
   - 审核页上，换了范围的取代标成“晋升”，写明从哪个范围提到哪个范围。
   - 系统找候选（2026-11-24）：同一类型、标题的词重合一半以上或标签相近（和找相近的条目同一个算法）的条目，写在几个岗位里的，几个岗位在 `teams.yaml` 的同一个团队里时建议提到那个团队，不然提到全公司；写在几个团队、项目里的，建议提到全公司。相近的连成一组（A 像 B、B 像 C，三条一组）。要提到的范围里已经有相近的条目时不再建议。只是建议，系统自己不提：人在审核页“可以晋升的”里每组挑一条（理由已经填好），做成一条晋升提议，再批准一次才生效；命令行是 `tcms suggest-promotions [--json]`。另外几条留在原来的范围里，要收掉的话人去改 Markdown。
-  - 用得多的也建议（2026-11-24）：agent 用到一条记一次，按条目、日期（UTC）、岗位累计。算用到的：`context_get` 按任务挑中、放了全文的（固定前缀里的规则和常驻条目每次都在，不算；只进目录的不算），`context_get` 的更新说明里给了全文的（4.4，2026-12-08），`context_read` 读了（现在这一版或旧版本）；`context_search` 搜到的不算。岗位、团队、项目里的一条，最近 30 天用了 20 次以上、并且在 5 天以上用过（一天里集中用很多次的不算），建议提到上一级（岗位在 `teams.yaml` 的团队里时提到那个团队，不然提到全公司；团队、项目提到全公司）。已经在上面相近的组里的、要提到的范围里已经有相近条目的不列。和相近的一样只是建议：审核页“可以晋升的”下面“用得多的条目”里一条一块，理由已经填好（哪些岗位用了几次），点一下做成晋升提议，再批准一次才生效；`tcms suggest-promotions` 也列。次数只留 90 天。
+  - 用得多的也建议（2026-11-24）：agent 用到一条记一次，按条目、日期（UTC）、岗位累计。算用到的：`context_get` 按任务挑中、放了全文的（固定前缀里的规则和常驻条目每次都在，不算；只进目录的不算），`context_get` 的更新说明里给了全文的（4.4，2026-12-08），`context_read` 读了（现在这一版或旧版本；分段读只算 `offset` 是 0 的那次，2026-12-08）；`context_search` 搜到的不算。岗位、团队、项目里的一条，最近 30 天用了 20 次以上、并且在 5 天以上用过（一天里集中用很多次的不算），建议提到上一级（岗位在 `teams.yaml` 的团队里时提到那个团队，不然提到全公司；团队、项目提到全公司）。已经在上面相近的组里的、要提到的范围里已经有相近条目的不列。和相近的一样只是建议：审核页“可以晋升的”下面“用得多的条目”里一条一块，理由已经填好（哪些岗位用了几次），点一下做成晋升提议，再批准一次才生效；`tcms suggest-promotions` 也列。次数只留 90 天。
   - I.P. 的岗位记忆作为来源（2026-11-24，`Intelligent-Position-release` PR #64，接法见 I.P. 仓库 `docs/ip/team-context.md` 第 8 节）：在 I.P. 里做，本系统不用改。I.P. 的岗位配了 `team` 和 `share_memory: true`、开了岗位记忆时，岗位记忆每有新的一版，I.P. 调一次模型挑出对整个团队都成立的（最多 3 条），用这个岗位的令牌调 `context_propose` 的 `create` 提到 `team:<团队>`，理由和证据（出自哪几个对话）写在提议里。走的是 agent 提议的同一条路：找相近的条目、挡乱提、人批准以后才生效。只用假模型和本机起的真实 `tcms serve` 测过。
+- **整理**（2026-12-08，`ade-context.md` 4.6 的 C7）：`memory` 越积越多，同一个范围里重复的、过时的，人可以一次合并、归档一批。
+  - 新的提议动作 `tidy`：一条提议管一个范围，几步操作，只有两种。`merge`：几条说同一件事，`keep` 那条原样留下，其余归档，提交信息和提议里写并进了哪条（条目的 `supersedes` 只能写一条，被并掉的不标被取代，就是归档；`context_read` 读到的是归档）。`archive`：归档一条，理由只能是 `stale`（过时）、`done`（做完了）、`wrong`（写错了）。没有改写、新增：改写走 `update`，新增走 `create`。
+  - 只能动 `memory` 类、生效的条目，都在这个范围里；人写的条目人自己在审核页、编辑器里改。每步记下条目的 id 和当时的版本号（和标题，给人看）。一次最多归档这个范围里生效记忆的五分之一（向上取整，至少 1 条，合并时并掉的也算），一条提议最多 50 步，同一条只能出现在一步里。
+  - 存的样子：`action` 是 `tidy`，步骤放在提议的 `ops`（JSON）里，`item_id`、`base_revision` 空着，类型是 `memory`，标题是摘要（比如“整理 role:macro 的记忆：合并 2 组、归档 3 条”），正文是空串，理由照常写、照常脱敏。挡重复按范围和步骤算（理由不算），一样的整理还没处理时再提返回原来那条。
+  - 谁来提：第一版只有人。系统在同一个范围的记忆里找相近的组（和找晋升候选同一个算法，只看 `memory`、只在同一个范围里比），建议每组留最近改过的那条；人挑好每组留哪条，做成一条整理提议（命令行 `tcms suggest-tidy`、`tcms tidy`）。提议人是人（岗位空着），和人发起的晋升一样，不占 agent 的 20 条。`context_propose` 不收 `tidy`：agent 提整理（比如 I.P. 定时跑一个整理岗位）以后再说，要先有 4.7 的评测。
+  - 批准：和别的批准排同一个提交队列。逐步查版本号，对不上的（被人改过、已经归档或被取代、换了范围或类型）那步跳过并写明原因，其余照做；和单条提议不同，不整条停下。审核的人可以去掉几步再批准（`tcms accept <id> --skip 2,3`）。每一步都做不了时停下，提议还是待审核，只能拒绝。批准做成一个提交，提交信息一步一行（跳过的也写，写明为什么），带 `Proposal:`、`Proposed-by:`、`Accepted-by:`，和别的批准一样。整理提议不能改了再接受（不能改标题、正文、文件，也不用 `--over`）。做到一半断了（提交了没记下）再批准时认得出来，只记下，不写第二遍。
+  - 回答里给一份摘要：合并了几组（并掉几条）、归档了几条、跳过几步和为什么；摘要也记进审计。配了远端时照现有的规矩先拉、后推。
+  - 撤销：revert 那个提交，标题回来以后索引按“恢复”（`restored`）记，条目回到生效。以后可以在审核页加“撤销这次整理”。
 
 ## 6. 接口
 
@@ -185,7 +193,7 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 | --- | --- | --- |
 | `context_get` | `role`, `team?`, `project?`, `task`, `budget_tokens`, `seen?` | 上下文包（第 4 节）和 `cursor`；带了 `seen` 时多一个 `update`（更新说明，4.4） |
 | `context_search` | `query`, `kind?`, `limit?` | 命中的条目：id、标题、范围、摘录 |
-| `context_read` | `id`, `revision?` | 一条的全文和元数据 |
+| `context_read` | `id`, `revision?`, `max_chars?`, `offset?` | 一条的全文（或一段）和元数据，`total_chars`、`next_offset` |
 | `context_changes` | `since_cursor` | 从那以后在可见范围里新增、修改、取代、归档的条目，和新的 `cursor` |
 | `context_propose` | `action`, `item_id?`, `draft`, `reason`, `evidence?` | 提议 id 和找到的矛盾 |
 
@@ -203,10 +211,15 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
   - 参数：数组，一项 `{"id": ..., "revision": ...}`，多出来的字段不看（上一次的 `included` 能原样传）。最多 2000 项；超了、id 不是条目 id、版本号小于 1 时报错（`isError` 和一句话）。工具描述里写明是给记着对话的程序用的，可以不写。
   - 返回的 `update`（只在带了 `seen` 时有）：`changed`（`id`、`seen_revision` 手上的版本号、`revision` 现在的）、`superseded`（`id`、`seen_revision`、`by` 取代它的条目、`revision` 那条现在的版本号）、`gone`（`id`、`revision` 手上的版本号）、`text`（追加用的一段，没有变化时是空串）、`tokens`（`text` 约多少 token）、`full`（`text` 里给了全文的条目 id）、`seen_next`（下次该传的，`[{"id", "revision"}]`，按 id 排）。
   - 不查库，`context_get` 照旧只在内存里那一份条目上算；服务不记会话。
+- 分段读（2026-12-08，`ade-context.md` 4.4、C2）：`context_read` 多两个可选参数，`max_chars`（这次最多读正文的几个字，正整数，不写不限）和 `offset`（从正文的第几个字读起，从 0 数，默认 0）；返回多 `total_chars`（正文一共几个字）和 `next_offset`（还有没读的时是下一段的起点，读完了是 null）。
+  - 只切正文，别的字段每段照样给。字按 Unicode 字符算（Rust 的 `chars()`，和标题 200 字、正文 2 万字一个算法），不会切坏一个字，一段一段拼起来和全文一样；表情的组合序列、带附加符号的字母可能分在两段，拼起来不变。
+  - `offset` 等于或超过正文的字数时，`body` 是空串、`next_offset` 是 null，不算出错；`max_chars` 是 0 时报错。
+  - 两个都不写时 `body` 是全文，和以前一样，只多 `total_chars` 和为 null 的 `next_offset`。读旧版本（`revision`）一样能分段；查库（行级安全那条查询）和范围检查不变，看不到的和不存在的照旧回答一样。
+  - 用到了（第 5 节找晋升候选用的次数）只在 `offset` 是 0 的那次记，接着读的不记。
 
 ### 6.2 命令行
 
-`tcms import <dir>`、`tcms reindex`、`tcms get ...`（和 `context_get` 一样，调试用；`--seen <JSON 文件>` 和 `seen` 参数一样，多打一段更新说明）、`tcms search ...`（和 `context_search` 一样）、`tcms proposals [<id>] [--status open|accepted|rejected|all]`（列表；写 id 时看一条：理由、证据、相近的条目、批准以后的差异）、`tcms accept <id> [--title] [--body-file] [--file] [--over N] [--note]`、`tcms reject <id> [--note]`、`tcms promote <id> [--to team:<团队>|org] --reason ...`（晋升，做成一条提议，见第 5 节）、`tcms suggest-promotions [--json]`（系统找的晋升候选：几个范围都写了的相近条目、用得多的条目，见第 5 节；`--json` 输出 `{"similar": [...], "used": [...]}`）、`tcms review-due [--within N]`（复核日期到了的生效条目，往后 N 天到期的也可以列）、`tcms token add|list|revoke`（给 agent 发令牌，`--reviewer` 发给审核的人；明文只显示一次）、`tcms serve [--stdio] [--sync-secs N] [--max-asset-mb N]`（`--max-asset-mb` 是编辑器里上传图片、附件的大小上限，默认 5）、`tcms sync`（和远端同步一次，见 6.5）、`tcms bench`。
+`tcms import <dir>`、`tcms reindex`、`tcms get ...`（和 `context_get` 一样，调试用；`--seen <JSON 文件>` 和 `seen` 参数一样，多打一段更新说明）、`tcms search ...`（和 `context_search` 一样）、`tcms proposals [<id>] [--status open|accepted|rejected|all]`（列表；写 id 时看一条：理由、证据、相近的条目、批准以后的差异；整理提议列出每一步，待审核时写明批准时哪几步会跳过、为什么）、`tcms accept <id> [--title] [--body-file] [--file] [--over N] [--note] [--skip 2,3]`（`--skip` 只用于整理提议，去掉这几步再批准）、`tcms reject <id> [--note]`、`tcms promote <id> [--to team:<团队>|org] --reason ...`（晋升，做成一条提议，见第 5 节）、`tcms suggest-promotions [--json]`（系统找的晋升候选：几个范围都写了的相近条目、用得多的条目，见第 5 节；`--json` 输出 `{"similar": [...], "used": [...]}`）、`tcms suggest-tidy [--json]`（系统找的整理候选：同一范围里相近的记忆，每组建议留哪条，写明这个范围一次最多归档几条；`--json` 输出 `{"scopes": [...]}`）、`tcms tidy [--scope <范围>] [--merge <留下的>,<并进去的>,...]... [--archive <id>:stale|done|wrong]... --reason ...`（人发起一条整理提议，合并在前、归档在后，见第 5 节“整理”）、`tcms review-due [--within N]`（复核日期到了的生效条目，往后 N 天到期的也可以列）、`tcms token add|list|revoke`（给 agent 发令牌，`--reviewer` 发给审核的人；明文只显示一次）、`tcms serve [--stdio] [--sync-secs N] [--max-asset-mb N]`（`--max-asset-mb` 是编辑器里上传图片、附件的大小上限，默认 5）、`tcms sync`（和远端同步一次，见 6.5）、`tcms bench`。
 
 ### 6.3 Markdown 和导入
 

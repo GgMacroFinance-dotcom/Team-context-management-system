@@ -14,6 +14,7 @@ use tcms_store::{Action, ItemRow, ProposalRow, Store};
 
 use crate::propose::item_id_of;
 use crate::sync::{RemoteReport, pull_before, push_after};
+use crate::tidy::TidyOutcome;
 
 /// 批准时人可以先改再接受。
 #[derive(Debug, Clone, Default)]
@@ -33,20 +34,25 @@ pub struct AcceptOptions {
     pub note: Option<String>,
     /// 上下文仓库的远端：提交之前先拉，提交以后推上去。`None` 是没配远端。
     pub remote: Option<Remote>,
+    /// 整理提议：去掉这几步再批准（从 1 数）。别的提议不能写。
+    pub skip: Vec<usize>,
 }
 
 /// 接受的结果。
 #[derive(Debug, Clone)]
 pub struct Accepted {
     pub proposal: ProposalRow,
-    /// 写成的条目。
+    /// 写成的条目。整理提议没有，是空的。
     pub item: String,
     pub commit: String,
+    /// 改的文件。整理提议改了几个文件时用顿号隔开（每个文件也在 [`TidyOutcome::files`] 里）。
     pub path: String,
     /// 之前已经写进去了（做到一半断过），这次只是记下。
     pub already_applied: bool,
     /// 配了远端时，拉和推的结果。
     pub remote: Option<RemoteReport>,
+    /// 整理提议：做了哪几步、跳过哪几步和为什么。别的提议是 `None`。
+    pub tidy: Option<TidyOutcome>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,7 +94,7 @@ pub fn default_path(scope: &Scope, kind: Kind) -> String {
     format!("{}/{}.md", scope.dir(), kind.label())
 }
 
-fn bad<T>(msg: impl Into<String>) -> Result<T, WriteError> {
+pub(crate) fn bad<T>(msg: impl Into<String>) -> Result<T, WriteError> {
     Err(WriteError::Invalid(msg.into()))
 }
 
@@ -126,6 +132,12 @@ pub async fn accept(
         });
     }
     let action: Action = p.action.parse().map_err(WriteError::Invalid)?;
+    if action == Action::Tidy {
+        return crate::tidy::accept_tidy(repo, store, decision, opts).await;
+    }
+    if !opts.skip.is_empty() {
+        return bad("--skip 只用于整理提议（tidy）");
+    }
     let kind: Kind = p.kind.parse().map_err(WriteError::Invalid)?;
     let scope: Scope = p.scope.parse().map_err(WriteError::Invalid)?;
     let result_id = item_id_of(&p);
@@ -171,6 +183,7 @@ pub async fn accept(
             })
             .map(done),
         Action::Archive => target.as_ref().filter(|r| r.status == "archived").map(done),
+        Action::Tidy => unreachable!("整理提议上面已经交给 accept_tidy"),
     };
     if let Some((path, commit)) = already {
         let proposal = decision
@@ -184,6 +197,7 @@ pub async fn accept(
             commit,
             path,
             already_applied: true,
+            tidy: None,
             remote: report,
         });
     }
@@ -273,6 +287,7 @@ pub async fn accept(
             let row = target.as_ref().expect("上面确认过");
             (row.path.clone(), Edit::Remove(parse_id(&row.id)?))
         }
+        Action::Tidy => unreachable!("整理提议上面已经交给 accept_tidy"),
     };
     let current = read_at(repo, head, &path)?;
     let content = apply(&path, current.as_deref(), &edit)?;
@@ -299,6 +314,7 @@ pub async fn accept(
         commit,
         path,
         already_applied: false,
+        tidy: None,
         remote: report,
     })
 }
@@ -337,6 +353,7 @@ fn commit_message(p: &ProposalRow, action: Action, title: &str, actor: &str) -> 
         Action::Update => "修改",
         Action::Supersede => "取代",
         Action::Archive => "归档",
+        Action::Tidy => "整理",
     };
     let first = format!("{verb}：{title}");
     let first: String = first.chars().take(72).collect();
