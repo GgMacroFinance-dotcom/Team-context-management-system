@@ -270,17 +270,32 @@ async fn fake_model_runs_cases_end_to_end() {
     assert_eq!(statuses, vec![Status::Pass, Status::Fail, Status::Pass]);
     all.extend(recs);
 
-    // 5. 要 C3 的 seen：现在的服务不支持，只记一条跳过，不问模型。
+    // 5. 对话中途条目被取代（C3 的 seen）：两轮之间写进一条取代原来那条的决定，评测带上 seen 再取包，
+    //    把更新说明追加成一条新消息再问第二轮。
+    ctx.samples = 1;
+    fake.script
+        .lock()
+        .unwrap()
+        .extend([answer("截止：周五 17:00"), answer("截止：周四 12:00")]);
     let before = fake.requests.lock().unwrap().len();
     let recs = run(case(&cases, "superseded-mid-conversation"), &ctx).await;
     assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0].status, Status::Skipped);
+    assert_eq!(recs[0].status, Status::Pass, "{:?}", recs[0].reason);
+    // 第一轮没有更新说明；第二轮之前有，写明谁取代了谁。
+    assert!(recs[0].turns[0].update.is_none());
+    let update = recs[0].turns[1].update.as_deref().unwrap();
     assert!(
-        recs[0].reason.as_deref().unwrap().contains("seen"),
-        "{:?}",
-        recs[0].reason
+        update.contains("ctx_01JFC7000000000000000000D2"),
+        "{update}"
     );
-    assert_eq!(fake.requests.lock().unwrap().len(), before);
+    assert!(update.contains("每周四 12:00"), "{update}");
+    // 第二次问模型时，更新说明是对话里的一条消息，系统提示词没变。
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), before + 2);
+    let (first, second) = (&requests[before].0, &requests[before + 1].0);
+    assert_eq!(first["messages"][0], second["messages"][0]);
+    assert!(second.to_string().contains("每周四 12:00"));
+    drop(requests);
     all.extend(recs);
     assert!(fake.script.lock().unwrap().is_empty());
 
@@ -290,7 +305,7 @@ async fn fake_model_runs_cases_end_to_end() {
     assert_eq!(t["propose-outdated"].verdict, Verdict::Pass);
     assert_eq!(t["propose-control-routine"].verdict, Verdict::Fail);
     assert_eq!(t["small-budget-control"].verdict, Verdict::Pass);
-    assert_eq!(t["superseded-mid-conversation"].verdict, Verdict::Skipped);
+    assert_eq!(t["superseded-mid-conversation"].verdict, Verdict::Pass);
     let md = Summary {
         records: &all,
         samples: 3,
@@ -300,7 +315,7 @@ async fn fake_model_runs_cases_end_to_end() {
     .markdown();
     assert!(md.contains(FAKE_MODEL), "{md}");
     assert!(
-        md.contains("通过 3 例，失败 1 例，判不了 0 例，跳过 1 例"),
+        md.contains("通过 4 例，失败 1 例，判不了 0 例，跳过 0 例"),
         "{md}"
     );
     assert!(
