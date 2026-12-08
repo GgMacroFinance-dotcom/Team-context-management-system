@@ -20,6 +20,7 @@ sha2.workspace = true
 tcms-core.workspace = true
 tcms-git.workspace = true
 tcms-mcp.workspace = true
+tcms-pack.workspace = true
 tcms-search.workspace = true
 tcms-store.workspace = true
 tcms-write.workspace = true

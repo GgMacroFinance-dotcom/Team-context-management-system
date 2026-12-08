@@ -610,7 +610,7 @@ pub(crate) async fn item(State(state): State<AppState>, Path(id): Path<String>) 
 }
 
 /// 索引到的那个提交里的 `teams.yaml`。读不了时当没有（岗位只能提到全公司），写一行日志。
-fn teams(state: &AppState, commit: Option<&str>) -> Option<Teams> {
+pub(crate) fn teams(state: &AppState, commit: Option<&str>) -> Option<Teams> {
     let commit = commit?;
     let read = ContextRepo::open(state.writer.repo())
         .map_err(|e| e.to_string())

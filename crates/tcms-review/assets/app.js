@@ -226,6 +226,7 @@
       else if (tab === "files" && parts.length > 1) { setTab("items"); await showFile(parts.slice(1).join("/")); }
       else if (tab === "promotions") await showPromotions();
       else if (tab === "tidy") await showTidy();
+      else if (tab === "pack") await showPack();
       else if (tab === "proposals") await (parts[1] ? showProposal(parts[1]) : showProposals());
       else location.hash = "#/proposals";
     } catch (e) {
@@ -1592,6 +1593,133 @@
       used.length ? h("p", { class: "muted small" },
         `岗位、团队、项目里的条目，最近 ${data.use_window_days} 天被 agent 用了至少 ${data.min_uses} 次、在至少 ${data.min_use_days} 天里用过（按任务挑中放了全文、或者读了全文都算一次）。共 ${data.used_total} 条${data.used_total > data.limit ? `，只列前 ${data.limit} 条` : ""}。`) : null,
       ...used);
+  }
+
+  // ---------- 按岗位看包（docs/ade-context.md 4.8） ----------
+
+  // 选岗位、团队、项目，写任务和预算，看编出来的包和每一条为什么在。团队选“按 teams.yaml”时不传，服务去查。
+  const TEAM_AUTO = "*";
+  const packForm = { role: "", team: TEAM_AUTO, project: "", task: "", budget: "", ran: false };
+  const PLACEMENT = {
+    prefix: ["固定前缀", "accepted"], full: ["全文", "accepted"], summary: ["摘要", "open"],
+    title: ["只列标题", ""], omitted: ["没列出", "rejected"],
+  };
+
+  async function showPack() {
+    const opts = await api("GET", "/api/pack-options");
+    if (!packForm.role && opts.roles.length) packForm.role = opts.roles[0].role;
+    if (!packForm.budget) packForm.budget = String(opts.budget.default);
+    const autoTeam = (role) => {
+      const r = opts.roles.find((x) => x.role === role);
+      return r && r.team ? `按 teams.yaml（${r.team}）` : "按 teams.yaml（没写，不带团队）";
+    };
+    const role = h("select", { id: "pack-role" }, opts.roles.map((r) =>
+      h("option", { value: r.role, selected: r.role === packForm.role },
+        `${r.role}${r.over ? "（前缀太长）" : ""}`)));
+    const team = h("select", { id: "pack-team" },
+      h("option", { value: TEAM_AUTO }, autoTeam(packForm.role)),
+      h("option", { value: "" }, "不带团队"),
+      opts.teams.map((t) => h("option", { value: t }, t)));
+    team.value = packForm.team;
+    role.addEventListener("change", () => { team.options[0].textContent = autoTeam(role.value); });
+    const project = h("select", { id: "pack-project" },
+      h("option", { value: "" }, "不带项目"),
+      opts.projects.map((p) => h("option", { value: p }, p)));
+    project.value = packForm.project;
+    const task = h("textarea", { id: "pack-task", class: "reason", rows: 3, placeholder: "这次在做什么，比如：写这周的宏观周报" });
+    task.value = packForm.task;
+    const budget = h("input", { type: "number", id: "pack-budget", min: opts.budget.min, max: opts.budget.max, value: packForm.budget });
+    const form = h("form", {
+      class: "stack panel", id: "pack-form",
+      onsubmit: (ev) => {
+        ev.preventDefault();
+        Object.assign(packForm, {
+          role: role.value, team: team.value, project: project.value,
+          task: task.value, budget: budget.value.trim(), ran: true,
+        });
+        route();
+      },
+    },
+    h("div", { class: "toolbar" },
+      h("label", {}, "岗位", role), h("label", {}, "团队", team), h("label", {}, "项目", project),
+      h("label", {}, "预算（token）", budget)),
+    h("label", {}, "任务", task),
+    h("div", { class: "actions" }, h("button", { type: "submit", class: "primary" }, "编包")));
+
+    // 前缀体检：每个岗位（带 teams.yaml 里的团队、不带项目）的固定前缀有多长。
+    const over = opts.roles.filter((r) => r.over);
+    const health = over.length
+      ? h("div", { class: "note warn", role: "status", id: "prefix-health" },
+        `固定前缀超过 ${opts.prefix_limit} token 的岗位：`,
+        over.map((r, i) => [i ? "、" : "", `${r.role}（约 ${r.prefix_tokens}）`]),
+        "。编一个包看最长的是哪几条。")
+      : null;
+    const parts = [
+      h("h1", {}, "按岗位看包"),
+      h("p", { class: "muted small" },
+        `和 agent 调 context_get 一样编一个包（用服务现在手上的条目），看每一条为什么在、在哪一级，每个范围占了多少 token。只是看，不算 agent 用到了条目。${opts.commit ? `索引到提交 ${short(opts.commit)}。` : ""}`),
+      health,
+      opts.roles.length ? form : h("div", { class: "panel" }, h("div", { class: "empty" }, "还没有岗位：teams.yaml 里没写，也没有岗位范围的条目。")),
+    ];
+    if (packForm.ran && packForm.role) {
+      const qs = new URLSearchParams({ role: packForm.role, task: packForm.task, budget: packForm.budget });
+      if (packForm.team !== TEAM_AUTO) qs.set("team", packForm.team);
+      if (packForm.project) qs.set("project", packForm.project);
+      try {
+        parts.push(packResult(await api("GET", `/api/pack?${qs}`)));
+      } catch (e) {
+        if (e.status === 401) return;
+        parts.push(failNote(e));
+      }
+    }
+    render(...parts);
+  }
+
+  function packResult(d) {
+    const p = d.pack;
+    const ex = d.explain;
+    const r = d.request;
+    const groups = ["prefix", "full", "summary", "title", "omitted"].map((pl) => {
+      const list = ex.entries.filter((e) => e.placement === pl);
+      if (!list.length) return null;
+      const total = pl === "omitted" ? d.omitted_total : list.length;
+      return h("section", { class: "pack-group", "data-placement": pl },
+        h("h2", {}, `${PLACEMENT[pl][0]}（${total} 条${total > list.length ? `，只列前 ${list.length} 条` : ""}）`),
+        h("div", { class: "panel" }, h("ul", { class: "list" }, list.map((e) => h("li", {},
+          h("a", { class: "row", href: `#/items/${enc(e.id)}` },
+            h("div", { class: "title" }, e.title),
+            h("div", { class: "meta" },
+              badge(PLACEMENT[pl][0], PLACEMENT[pl][1]),
+              h("span", {}, `${e.scope} · ${kindWord(e.kind)} · 第 ${e.revision} 版`),
+              e.tokens ? h("span", {}, `约 ${e.tokens} token`) : null),
+            h("div", { class: "why" }, e.why)))))));
+    });
+    const scopes = h("table", { class: "scopes" },
+      h("thead", {}, h("tr", {}, ["范围", "前缀 token", "按任务挑的 token", "前缀", "全文", "摘要", "只列标题", "没列出"].map((t) => h("th", {}, t)))),
+      h("tbody", {},
+        ex.scopes.map((s) => h("tr", {}, [s.scope, s.prefix_tokens, s.task_tokens, s.prefix, s.full, s.summary, s.title, s.omitted].map((v) => h("td", {}, v)))),
+        h("tr", {}, h("td", {}, "包头、小标题、最后一行"), h("td", { colspan: 7 }, `约 ${ex.other_tokens}`))));
+    const check = ex.prefix_check;
+    return h("div", { id: "pack-result" },
+      h("p", { class: "small", id: "pack-summary" },
+        `${r.role}${r.team ? ` · 团队 ${r.team}` : " · 不带团队"}${r.project ? ` · 项目 ${r.project}` : ""} · 预算 ${r.budget} · 今天 ${r.today}（UTC）。` +
+        `固定前缀约 ${p.prefix_tokens} token，按任务挑的部分约 ${p.task_tokens} token；全文 ${p.included.length} 条（其中前缀 ${p.included.filter((i) => i.section === "prefix").length} 条），` +
+        `目录 ${p.listed.length} 条（带摘要 ${p.summarized.length} 条），没列出 ${p.omitted} 条。`),
+      d.notes.map((n) => h("div", { class: "note warn", role: "status" }, n)),
+      p.warnings.map((n) => h("div", { class: "note warn", role: "status" }, n)),
+      check ? h("div", { class: "note err", role: "alert", id: "prefix-check" },
+        h("div", {}, `前缀体检：固定前缀约 ${check.tokens} token，超过了 ${check.limit}（常用预算 8000 的一半）。前缀总是整段给出，比预算还大时按任务挑的部分是空的。最长的几条：`),
+        h("ul", {}, check.longest.map((e) => h("li", {},
+          h("a", { href: `#/items/${enc(e.id)}` }, e.title), ` · ${e.scope} · ${kindWord(e.kind)} · 约 ${e.tokens} token`)))) : null,
+      ex.terms.length
+        ? h("p", { class: "muted small" }, `任务切出的词（${ex.terms.length} 个）：${ex.terms.join("、")}`)
+        : h("p", { class: "muted small" }, "任务里没有能检索的词，没有条目命中。"),
+      groups,
+      h("h2", {}, "每个范围占了多少"),
+      h("div", { class: "panel scroll" }, scopes),
+      h("h2", {}, "编出来的包"),
+      h("details", { class: "conflict", id: "pack-prefix" }, h("summary", {}, `固定前缀（放进系统提示词，约 ${p.prefix_tokens} token）`), h("pre", { class: "body" }, p.prefix)),
+      h("details", { class: "conflict", id: "pack-task-text" }, h("summary", {}, `按任务挑的部分（放在对话开头，约 ${p.task_tokens} token）`), h("pre", { class: "body" }, p.task || "（空）")));
   }
 
   // 改单条的纯文本：标题、标签、复核日期、正文。类型、范围不在这里改。

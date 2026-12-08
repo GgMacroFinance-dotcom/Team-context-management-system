@@ -1,5 +1,5 @@
 // 在浏览器里把审核页点一遍：登录、看提议、接受、改了再接受、拒绝、待复核、浏览、改单条、
-// 可以整理的（挑留哪条、做成整理提议、打开时标出会跳过的步骤、勾掉一步再批准）。
+// 可以整理的（挑留哪条、做成整理提议、打开时标出会跳过的步骤、勾掉一步再批准）、按岗位看包。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/review-walk.js http://127.0.0.1:7351 tcms-demo/reviewer.txt tcms-demo/agent.txt [截图目录]
@@ -188,6 +188,35 @@ async function api(method, p, body) {
   check(await st(3) === 'active' && await st(1) === 'archived' && await st(2) === 'archived', '留下的那条还在，并进去的两条归档了');
   check(await st(4) === 'active' && await st(5) === 'active' && await st(6) === 'active', '勾掉的、跳过的那几步没动');
 
+  // 按岗位看包：选岗位、写任务，看每一条为什么在、每个范围占了多少，和编出来的包。
+  await page.click('nav a[data-tab=pack]');
+  await page.waitForSelector('#pack-form');
+  const roles = await page.$$eval('#pack-role option', (els) => els.map((e) => e.value));
+  check(roles.includes('macro'), `按岗位看包：岗位里有 macro（${roles.join('，')}）`);
+  check((await page.textContent('#pack-team option')).includes('research'), '团队默认按 teams.yaml，写明是 research');
+  await page.selectOption('#pack-role', 'macro');
+  await page.fill('#pack-task', '周报前要核对统计局的数');
+  await page.fill('#pack-budget', '8000');
+  await page.click('#pack-form button[type=submit]');
+  await page.waitForSelector('#pack-result');
+  check((await page.textContent('#pack-summary')).includes('macro · 团队 research'), '编出来的包用的是 macro、团队 research');
+  const prefixWhy = await page.$$eval('[data-placement=prefix] .why', (els) => els.map((e) => e.textContent));
+  check(prefixWhy.length === 2 && prefixWhy.every((w) => w === '规则，总在固定前缀'), `固定前缀里是两条规则，写明为什么：${prefixWhy.join('，')}`);
+  const fullWhy = await page.$$eval('[data-placement=full] .why', (els) => els.map((e) => e.textContent));
+  check(fullWhy.length > 0 && fullWhy.every((w) => w.startsWith('命中任务（分数 ') && w.endsWith('放了全文')), `按任务挑中的写了分数和命中的词：${fullWhy[0]}`);
+  const scopeRows = await page.$$eval('table.scopes tbody tr td:first-child', (els) => els.map((e) => e.textContent));
+  check(scopeRows.includes('org') && scopeRows.includes('role:macro'), `每个范围占了多少 token：${scopeRows.join('，')}`);
+  await page.click('#pack-prefix summary');
+  check((await page.textContent('#pack-prefix pre')).startsWith('# 团队上下文'), '展开能看到编出来的固定前缀');
+  await shot('15-pack');
+  // 预算小一点：命中的放不下全文，写明是装不下（或目录也放不下）。
+  await page.fill('#pack-budget', '560');
+  await page.click('#pack-form button[type=submit]');
+  await page.waitForFunction(() => (document.querySelector('#pack-summary') || {}).textContent?.includes('预算 560'));
+  const lower = await page.$$eval('[data-placement=summary] .why, [data-placement=title] .why, [data-placement=omitted] .why', (els) => els.map((e) => e.textContent));
+  check(lower.some((w) => w.startsWith('命中任务') && /装不下|放不下/.test(w)), `预算小时写明命中的是装不下：${lower.join('，')}`);
+  await shot('16-pack-small');
+
   // 窄屏。
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto(`${base}/review#/proposals`);
@@ -195,6 +224,11 @@ async function api(method, p, body) {
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
   check(!overflow, '手机宽度下没有横向滚动');
   await shot('11-mobile');
+  await page.goto(`${base}/review#/pack`);
+  await page.waitForSelector('#pack-result');
+  const packOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+  check(!packOverflow, '手机宽度下看包的页面也没有横向滚动');
+  await shot('17-pack-mobile');
 
   check(errors.length === 0, `浏览器控制台没有报错${errors.length ? '：' + errors.join(' | ') : ''}`);
   await browser.close();

@@ -374,6 +374,8 @@ Uploaded-by: 王审核（tok_01JDX4...）
 
 审核页（第 5 步）没有加新的基准：它的接口是人点一下调一次，不在热路径上；接受、改单条和 `tcms accept` 走同一个提交队列，批准的耗时已经在 `bench serve` 里量了。
 
+包的解释和前缀体检（2026-12-08，`ade-context.md` C5）也没有加基准：`tcms get --explain` 和审核页“按岗位看包”是人看的，编完包以后另算（再打一次分、切一遍词），`compile` 没改，`bench read` 量的编包不受影响。
+
 记下条目用了几次（2026-11-24）没有加新的基准：`context_get`、`context_read` 每次只多一次内存里的加一，写库在后台的循环里；`bench serve` 的往返已经含了它，加了以后量（普通账号）`context_get` 中位数 7.7 毫秒、p95 9.4 毫秒，`context_read` 中位数 0.8 毫秒、p95 1.0 毫秒，和以前差不多。找用得多的候选只多一次按 30 天汇总的查询，是人打开审核页时查的，不在热路径上。
 
 提议时记下 agent 手上有什么（2026-12-08，`ade-context.md` C6）也没有加新的基准：`context_get` 多一次在互斥锁里复制这次的 `included`（或 `seen_next`），`context_read` 多记一项，`context_propose` 多取一份快照、多写一列。同一台机器上先后跑 `bench serve`（超级用户）：加之前 `context_get` 中位数 9.1 毫秒、p95 14.2 毫秒，加了以后两次 9.3 / 14.7 毫秒和 8.3 / 11.2 毫秒，在波动以内；`context_propose` 中位数 1.5 到 1.9 毫秒。

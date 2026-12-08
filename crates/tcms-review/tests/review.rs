@@ -2143,6 +2143,136 @@ async fn upload_and_fetch_assets() {
 }
 
 #[tokio::test]
+async fn pack_by_role_with_explanation() {
+    let Some(f) = fixture().await else { return };
+    // 要审核的人的令牌，agent 的不行。
+    for token in [None, Some(f.agent_secret.as_str())] {
+        let r = send(&f.app, "GET", "/api/pack?role=macro&task=x", token, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+        let r = send(&f.app, "GET", "/api/pack-options", token, None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+
+    // 能选的：teams.yaml 里的和条目里出现过的；每个岗位带前缀有多长。
+    let o = get(&f, "/api/pack-options").await;
+    assert_eq!(o["roles"][0]["role"], "macro", "{o}");
+    assert_eq!(o["roles"][0]["team"], "research");
+    assert_eq!(o["roles"][0]["over"], false);
+    assert!(o["roles"][0]["prefix_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(o["roles"].as_array().unwrap().len(), 1);
+    assert_eq!(o["teams"], json!(["research"]));
+    assert_eq!(o["projects"], json!([]));
+    assert_eq!(o["prefix_limit"], 4000);
+
+    // 团队不写时按 teams.yaml；编出来的包和 context_get 的一样。
+    let v = get(
+        &f,
+        "/api/pack?role=macro&task=CPI%20%E6%95%B0%E6%8D%AE&budget=8000",
+    )
+    .await;
+    assert_eq!(v["request"]["team"], "research", "{v}");
+    assert_eq!(v["request"]["task"], "CPI 数据");
+    let index = f.live.current();
+    let visibility = tcms_search::Visibility::agent("macro", Some("research"), None).unwrap();
+    let today = tcms_core::utc_today();
+    let same = tcms_pack::compile(
+        &index,
+        &tcms_pack::Request {
+            visibility: &visibility,
+            task: "CPI 数据",
+            budget_tokens: 8000,
+            today: &today,
+            seen: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(v["pack"], serde_json::to_value(&same).unwrap());
+    // 每一条为什么在。
+    let entries = v["explain"]["entries"].as_array().unwrap();
+    let entry = |id: &str| entries.iter().find(|e| e["id"] == id).unwrap().clone();
+    assert_eq!(entry(RULE)["placement"], "prefix");
+    assert_eq!(entry(RULE)["why"], "规则，总在固定前缀");
+    let hit = entry(MACRO);
+    assert_eq!(hit["placement"], "full", "{hit}");
+    assert_eq!(hit["matched"], json!(["cpi", "数据"]));
+    assert!(
+        hit["why"].as_str().unwrap().ends_with("，放了全文"),
+        "{hit}"
+    );
+    assert_eq!(entry(OLD)["placement"], "title");
+    assert_eq!(entry(OLD)["why"], "没命中任务，只列标题");
+    assert_eq!(entries.len(), 4);
+    let scopes: Vec<&str> = v["explain"]["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["scope"].as_str().unwrap())
+        .collect();
+    assert_eq!(scopes, ["org", "role:macro"]);
+    assert_eq!(v["explain"]["prefix_check"], Value::Null);
+    assert_eq!(v["omitted_total"], 0);
+    assert_eq!(v["notes"], json!([]));
+    // 审核的人看包不算 agent 用到了条目。
+    assert_eq!(f.live.flush_uses().await.unwrap(), 0);
+
+    // 团队写空串是不带团队；项目下没有条目时说一句。
+    let v = get(&f, "/api/pack?role=macro&team=&project=q4&task=x").await;
+    assert_eq!(v["request"]["team"], Value::Null);
+    assert_eq!(v["request"]["project"], "q4");
+    assert_eq!(v["request"]["budget"], 8000);
+    assert_eq!(v["notes"], json!(["项目 q4 下没有条目"]));
+    // teams.yaml 里没有的岗位：只看 org、岗位和项目。
+    let v = get(&f, "/api/pack?role=data&task=x").await;
+    assert_eq!(v["request"]["team"], Value::Null);
+    assert!(
+        v["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("teams.yaml 里没有岗位 data")
+    );
+
+    // 参数不对。
+    for bad in [
+        "/api/pack?task=x",
+        "/api/pack?role=a%20b&task=x",
+        "/api/pack?role=macro&budget=abc",
+        "/api/pack?role=macro&budget=50",
+        "/api/pack?role=macro&budget=200001",
+    ] {
+        let r = send(&f.app, "GET", bad, Some(&f.reviewer), None).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert_eq!(r.json()["code"], "invalid", "{bad}");
+    }
+
+    // 前缀体检：岗位里加一条很长的常驻条目。
+    let big = "ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG";
+    f.repo
+        .commit(
+            &[put(
+                "role-macro/常驻.md",
+                &format!(
+                    "## 很长的背景\n<!-- ctx id={big} kind=fact tags=pinned -->\n{}\n",
+                    "背景很长。".repeat(900)
+                ),
+            )],
+            "很长的常驻条目",
+            &Author::default(),
+        )
+        .unwrap();
+    tcms_index::reindex(&f.repo, &f.store, false).await.unwrap();
+    assert!(f.live.refresh().await.unwrap().is_some());
+    let o = get(&f, "/api/pack-options").await;
+    assert_eq!(o["roles"][0]["over"], true, "{o}");
+    let v = get(&f, "/api/pack?role=macro&task=CPI").await;
+    let check = &v["explain"]["prefix_check"];
+    assert_eq!(check["longest"][0]["id"], big, "{check}");
+    assert_eq!(check["longest"][1]["id"], RULE);
+    assert!(check["tokens"].as_u64().unwrap() > 4000);
+    // 只给人看：不在返回给 agent 的提醒里。
+    assert_eq!(v["pack"]["warnings"], json!([]));
+}
+
+#[tokio::test]
 async fn item_mentions() {
     let Some(f) = fixture().await else { return };
     // 宏观那条的正文里提到规则那条（编辑器里打 @ 插进来的就是这样的链接），还提到一个不存在的。

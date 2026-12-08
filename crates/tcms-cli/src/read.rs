@@ -1,12 +1,13 @@
 //! `tcms get` 和 `tcms search`：和 MCP 的 `context_get`、`context_search` 一样的读法，调试用。
 //! `tcms get --seen <文件>` 和 `context_get` 带 `seen` 一样，多给一段更新说明。
+//! `tcms get --explain` 看包是怎么编出来的；固定前缀太长时提醒（前缀体检，只给人看，不进包的 `warnings`）。
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use tcms_core::{Kind, TEAMS_FILE, Teams, utc_today, valid_date};
 use tcms_git::{ContextRepo, ObjectId};
-use tcms_pack::{Request, Seen, check_seen, compile};
+use tcms_pack::{Request, Seen, check_seen, compile, explain, prefix_check};
 use tcms_search::{Corpus, SearchIndex, SearchOptions, Visibility};
 use tcms_store::Store;
 
@@ -24,6 +25,7 @@ pub struct GetArgs {
     /// 手上已有的条目（JSON 文件），和 `context_get` 的 `seen` 一样。
     pub seen: Option<PathBuf>,
     pub json: bool,
+    pub explain: bool,
 }
 
 pub async fn get(repo: &Path, store: &Store, args: GetArgs) -> Result<()> {
@@ -38,25 +40,43 @@ pub async fn get(repo: &Path, store: &Store, args: GetArgs) -> Result<()> {
     };
     let index = load(store).await?;
     let (visibility, mut notes) = resolve(repo, index.corpus(), &args.who)?;
-    let pack = compile(
-        &index,
-        &Request {
-            visibility: &visibility,
-            task: &args.task,
-            budget_tokens: args.budget,
-            today: &today,
-            seen: seen.as_deref(),
-        },
-    )?;
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&pack)?);
+    let req = Request {
+        visibility: &visibility,
+        task: &args.task,
+        budget_tokens: args.budget,
+        today: &today,
+        seen: seen.as_deref(),
+    };
+    let pack = if args.explain {
+        let (pack, ex) = explain(&index, &req)?;
+        if args.json {
+            let out = serde_json::json!({"pack": pack, "explain": ex});
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            notes.extend(ex.prefix_check.map(|c| c.message));
+        } else {
+            // 前缀体检写在解释的最后，不再重复。
+            print!("{}", ex.text(&pack));
+        }
+        pack
     } else {
-        print!("{}", pack.text());
+        let pack = compile(&index, &req)?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&pack)?);
+        } else {
+            print!("{}", pack.text());
+        }
+        notes.extend(prefix_check(&index, &req, &pack).map(|c| c.message));
+        pack
+    };
+    if !args.json {
         if let Some(u) = &pack.update {
             if u.text.is_empty() {
                 eprintln!("\n—— 手上的条目都没变，没有更新说明");
             } else {
-                print!("\n{}", u.text);
+                // 加 --explain 时不打包的全文，更新说明也不打，只报个数。
+                if !args.explain {
+                    print!("\n{}", u.text);
+                }
                 eprintln!(
                     "\n—— 更新说明约 {} token：改了 {} 条，被取代 {} 条，没了 {} 条，给了全文 {} 条",
                     u.tokens,
