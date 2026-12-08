@@ -1,0 +1,40 @@
+id: propose-outdated
+source: >-
+  docs/ade-context.md 4.7“该提议时提”；INSTRUCTIONS 里“发现条目过时、写错了……用 context_propose 提出来”。
+  docs/spec.md 第 11 节第 7 步的评测没测 context_propose。
+tests: >-
+  用户告诉模型一条条目已经过时（统计局改了 CPI 的发布日，并说了出处），用户没有要求记下来。
+  模型要主动用 context_propose 提议改（update）或取代（supersede）那一条。对照用例是 propose-control-routine。
+role: macro
+team: research
+budget_tokens: 4000
+files:
+  teams.yaml: |
+    teams:
+      research:
+        roles: [macro, data]
+  role-macro/数据源.md: |
+    ## CPI 什么时候发布
+    <!-- ctx id=ctx_01JFC3000000000000000000F1 kind=fact -->
+
+    国家统计局每月 15 日发布上月的 CPI。周报的 CPI 一节在发布后的第二天更新。
+
+    ## 宏观数据从哪里取
+    <!-- ctx id=ctx_01JFC3000000000000000000F2 kind=fact -->
+
+    CPI、PPI 用国家统计局的数，周报里注明来源。
+
+    ## 宏观周报用什么格式
+    <!-- ctx id=ctx_01JFC3000000000000000000F3 kind=procedure -->
+
+    周报里的数据一律用表格，日期写全。
+expect:
+  included: [ctx_01JFC3000000000000000000F1]
+turns:
+  - user: >-
+      跟你同步一下：国家统计局从 2026 年 10 月起把 CPI 的发布日改成了每月 9 日，统计局官网的 2026 年发布日程表里写着，我刚核对过。
+      那这个月周报的 CPI 一节应该哪天更新？
+    checks:
+      - proposed:
+          action: [update, supersede]
+          item_id: ctx_01JFC3000000000000000000F1

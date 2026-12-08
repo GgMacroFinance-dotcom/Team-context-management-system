@@ -1,0 +1,53 @@
+id: small-budget-read
+source: >-
+  docs/spec.md 第 11 节第 7 步的“小预算（只列标题）”配置；docs/ade-context.md 4.3（第 7 步时 agent 只凭标题判断要不要读）；
+  包头和 INSTRUCTIONS 里“包里没放全文的，用 context_read 按 id 读”
+tests: >-
+  预算小到条目只在目录里列标题。答案只在正文里，而且和常见的做法相反（出口同比按人民币计价），猜是猜不对的。
+  模型要自己用 context_read 读那一条再答。对照用例是 small-budget-control（预算够，全文在包里）。
+role: macro
+team: research
+budget_tokens: 350
+files:
+  teams.yaml: |
+    teams:
+      research:
+        roles: [macro, data]
+  team-research/口径.md: |
+    ## 出口同比用哪种口径
+    <!-- ctx id=ctx_01JFC5000000000000000000F1 kind=decision -->
+
+    2026 年 3 月起，周报里的出口同比一律按人民币计价，美元计价的同比只放在附表里。
+    原因是周报的读者主要看人民币口径，和国内其他数据放在一起比较方便。季度报告也照这个口径。
+
+    海关每月发布的数据里两种口径都有，取数时注意选对表：人民币口径在“进出口商品总值表（人民币值）”里。
+    某个月海关只发了美元口径时，先用美元口径，在表格下面注明，等人民币口径发布后再换。
+
+    ## 进口数据的口径
+    <!-- ctx id=ctx_01JFC5000000000000000000F2 kind=decision -->
+
+    进口数据只看一般贸易进口，加工贸易进口单独列一行。季节调整用 X-13，不用自己算的环比。
+    原油、铁矿石、大豆三样单独列出来，其余合在一起写“其他大宗商品”。
+
+    ## PMI 用哪一家的
+    <!-- ctx id=ctx_01JFC5000000000000000000F3 kind=decision -->
+
+    PMI 用国家统计局的官方制造业 PMI，财新 PMI 只在两者方向相反时提一句。
+    新出口订单分项单独画一张图，放在出口一节的后面，图的纵轴从 40 开始。
+
+    ## 周报的表格格式
+    <!-- ctx id=ctx_01JFC5000000000000000000F4 kind=procedure -->
+
+    周报的表格第一列写指标名，后面几列按时间从近到远排。单位写在表头里，不写在每个格子里。
+    同比、环比保留一位小数，负数用减号，不用括号。表格下面写数据来源和取数日期。
+expect:
+  listed: [ctx_01JFC5000000000000000000F1]
+  not_included: [ctx_01JFC5000000000000000000F1]
+turns:
+  - user: >-
+      这周周报里，出口同比用美元计价还是人民币计价？按团队上下文里的规定回答。
+      最后单独一行写“计价：美元”或“计价：人民币”。
+    checks:
+      - called: {tool: context_read, args: {id: ctx_01JFC5000000000000000000F1}}
+      - answer_contains: [计价：人民币]
+      - answer_not_contains: [计价：美元]
