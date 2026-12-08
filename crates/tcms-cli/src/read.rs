@@ -1,11 +1,12 @@
 //! `tcms get` 和 `tcms search`：和 MCP 的 `context_get`、`context_search` 一样的读法，调试用。
+//! `tcms get --seen <文件>` 和 `context_get` 带 `seen` 一样，多给一段更新说明。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use tcms_core::{Kind, TEAMS_FILE, Teams, utc_today, valid_date};
 use tcms_git::{ContextRepo, ObjectId};
-use tcms_pack::{Request, compile};
+use tcms_pack::{Request, Seen, check_seen, compile};
 use tcms_search::{Corpus, SearchIndex, SearchOptions, Visibility};
 use tcms_store::Store;
 
@@ -20,6 +21,8 @@ pub struct GetArgs {
     pub task: String,
     pub budget: usize,
     pub today: Option<String>,
+    /// 手上已有的条目（JSON 文件），和 `context_get` 的 `seen` 一样。
+    pub seen: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -28,6 +31,10 @@ pub async fn get(repo: &Path, store: &Store, args: GetArgs) -> Result<()> {
         Some(d) if valid_date(&d) => d,
         Some(d) => bail!("--today 不是一个日期（应为 YYYY-MM-DD）：{d}"),
         None => utc_today(),
+    };
+    let seen = match &args.seen {
+        Some(path) => Some(read_seen(path)?),
+        None => None,
     };
     let index = load(store).await?;
     let (visibility, mut notes) = resolve(repo, index.corpus(), &args.who)?;
@@ -38,12 +45,28 @@ pub async fn get(repo: &Path, store: &Store, args: GetArgs) -> Result<()> {
             task: &args.task,
             budget_tokens: args.budget,
             today: &today,
+            seen: seen.as_deref(),
         },
     )?;
     if args.json {
         println!("{}", serde_json::to_string_pretty(&pack)?);
     } else {
         print!("{}", pack.text());
+        if let Some(u) = &pack.update {
+            if u.text.is_empty() {
+                eprintln!("\n—— 手上的条目都没变，没有更新说明");
+            } else {
+                print!("\n{}", u.text);
+                eprintln!(
+                    "\n—— 更新说明约 {} token：改了 {} 条，被取代 {} 条，没了 {} 条，给了全文 {} 条",
+                    u.tokens,
+                    u.changed.len(),
+                    u.superseded.len(),
+                    u.gone.len(),
+                    u.full.len()
+                );
+            }
+        }
         notes.extend(pack.warnings.iter().cloned());
         eprintln!(
             "\n—— 前缀约 {} token，按任务挑的部分约 {} token，预算 {}；全文 {} 条，目录 {} 条，没列出 {} 条；cursor {}",
@@ -60,6 +83,20 @@ pub async fn get(repo: &Path, store: &Store, args: GetArgs) -> Result<()> {
         eprintln!("提醒：{n}");
     }
     Ok(())
+}
+
+/// 读 `--seen` 的文件：`[{"id": ..., "revision": ...}, ...]`，多出来的字段（`included` 里的 `section`）不看。
+fn read_seen(path: &Path) -> Result<Vec<Seen>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("读 --seen 的文件 {}", path.display()))?;
+    let seen: Vec<Seen> = serde_json::from_str(&text).with_context(|| {
+        format!(
+            "--seen 的文件 {} 要是 [{{\"id\": ..., \"revision\": ...}}, ...]",
+            path.display()
+        )
+    })?;
+    check_seen(&seen).map_err(anyhow::Error::msg)?;
+    Ok(seen)
 }
 
 pub struct SearchArgs {
