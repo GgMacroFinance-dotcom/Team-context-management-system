@@ -4045,6 +4045,7 @@ dependencies = [
  "tcms-git",
  "tcms-index",
  "tcms-mcp",
+ "tcms-pack",
  "tcms-search",
  "tcms-store",
  "tcms-write",

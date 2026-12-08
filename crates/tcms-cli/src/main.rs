@@ -97,6 +97,10 @@ enum Command {
         /// 用 JSON 输出（前缀、按任务挑的部分、放了哪些条目、cursor）。
         #[arg(long)]
         json: bool,
+        /// 不打包的全文，改打每一条为什么在、在哪一级（规则、常驻、分数和命中的词、装不下还是没命中），
+        /// 每个范围占了多少 token。和 --json 一起用时输出 {"pack": …, "explain": …}。
+        #[arg(long)]
+        explain: bool,
     },
     /// 全文检索，和 MCP 的 context_search 一样（调试用）。不写 --role 时看全部范围。
     Search {
@@ -341,6 +345,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             today,
             seen,
             json,
+            explain,
         } => {
             let store = connect(&cli.schema).await?;
             let args = read::GetArgs {
@@ -354,6 +359,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 today,
                 seen,
                 json,
+                explain,
             };
             read::get(&cli.repo, &store, args).await?;
             Ok(ExitCode::SUCCESS)

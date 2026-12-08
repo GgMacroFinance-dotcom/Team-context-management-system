@@ -9,6 +9,7 @@
 //! - 批准、改单条要写 git：放在一个专门的线程里排队做（[`Writer`]），和命令行的 `tcms accept` 排在同一个提交队列里。
 //! - `/collab/{条目 id}`：多人同时改一条（`docs/editor.md` E5），WebSocket，连上以后第一条消息给令牌。
 //! - `/hooks/push`：远端推送的 webhook（[`push_hook`]，配了 `TCMS_WEBHOOK_SECRET` 和远端时才有），签名对了马上同步一次。
+//! - 按岗位看包（`/api/pack-options`、`/api/pack`）：和 `context_get` 一样编一个包，带解释和前缀体检（`pack.rs`）。
 //!
 //! 可以整理的（`GET /api/tidy`）：系统找的同一范围里相近的记忆；`POST /api/tidy` 做成一条整理提议，提议页
 //! （`GET /api/proposals/{id}` 的 `tidy`）列出每一步、标出批准时会跳过的，接受时可以带 `skip` 去掉几步。
@@ -18,6 +19,7 @@
 mod api;
 mod collab;
 mod hooks;
+mod pack;
 mod writer;
 
 use std::sync::Arc;
@@ -115,6 +117,8 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         .route("/api/promotions", get(api::promotions))
         .route("/api/tidy", get(api::tidy).post(api::propose_tidy))
         .route("/api/remote", get(api::remote))
+        .route("/api/pack-options", get(pack::options))
+        .route("/api/pack", get(pack::pack))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_reviewer,

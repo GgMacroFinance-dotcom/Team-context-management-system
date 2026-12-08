@@ -146,7 +146,7 @@ button.link { background: none; border: none; color: var(--accent); cursor: poin
 form.stack { display: grid; gap: 10px; margin-top: 12px; }
 form.stack label { display: grid; gap: 4px; }
 form.stack label.inline { display: flex; gap: 8px; align-items: center; }
-input[type=text], input[type=password], input[type=date], input[type=search], select, textarea {
+input[type=text], input[type=password], input[type=date], input[type=search], input[type=number], select, textarea {
   width: 100%; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel);
 }
 .toolbar input, .toolbar select { width: auto; }
@@ -177,6 +177,17 @@ ol.tidy-steps { padding-left: 24px; margin: 0; }
 ol.tidy-steps li { margin: 8px 0; overflow-wrap: anywhere; }
 ol.tidy-steps label { display: flex; gap: 8px; align-items: flex-start; }
 ol.tidy-steps .note { margin: 4px 0 0; }
+
+/* 按岗位看包：每一级一块，每条下面一句为什么；各范围的表窄屏时自己横着滚，页面不横滚。 */
+.pack-group h2 { margin-top: 16px; }
+.row .why { font-size: 13px; overflow-wrap: anywhere; }
+.scroll { overflow-x: auto; }
+table.scopes { border-collapse: collapse; width: 100%; font-size: 13px; }
+table.scopes th, table.scopes td { border-bottom: 1px solid var(--line); padding: 4px 8px; text-align: left; white-space: nowrap; }
+table.scopes th { color: var(--muted); font-weight: 500; }
+#pack-form .toolbar { margin-bottom: 0; }
+#pack-budget { width: 8em; }
+#prefix-check ul { margin: 6px 0 0; padding-left: 20px; }
 
 
 /* 整个文件按块显示（web/editor 打包的编辑器，E0 只读）。 */

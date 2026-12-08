@@ -10,10 +10,11 @@
 //! - 标题和正文里像起止标记的字（`[ctx_`、`[/ctx_`）前面加一个反斜杠，冒充不了一条的开始和结束
 //!   （[`escape_markers`]）。
 //! - 请求带了调用方手上的条目（`seen`）时，多算一段更新说明（[`Update`]，见 `update.rs`）。
+//! - 给人看的解释和前缀体检在 [`explain()`]、[`prefix_check`]，编完包另算，不在 `compile` 里。
 
-mod update;
-
+mod explain;
 mod summary;
+mod update;
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -22,6 +23,10 @@ use serde::Serialize;
 use tcms_core::Kind;
 use tcms_search::{CorpusItem, Error, SearchIndex, Visibility, is_cjk};
 
+pub use explain::{
+    Entry, Explain, PREFIX_WARN_LIST, PREFIX_WARN_TOKENS, Placement, PrefixCheck, ScopeUse,
+    explain, prefix_check,
+};
 pub use summary::{SUMMARY_CHARS, summary};
 pub use update::{Changed, MAX_SEEN, Seen, Superseded, UPDATE_HEAD, Update, check_seen};
 
