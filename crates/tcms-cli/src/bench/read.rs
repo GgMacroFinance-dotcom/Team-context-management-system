@@ -64,8 +64,8 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
         m.memory
     );
     println!(
-        "  平均每个包：可见 {:.0} 条，全文 {:.1} 条，目录 {:.1} 条，约 {:.0} token",
-        m.visible, m.included, m.listed, m.tokens
+        "  平均每个包：可见 {:.0} 条，全文 {:.1} 条，目录 {:.1} 条（带摘要 {:.1} 条），约 {:.0} token",
+        m.visible, m.included, m.listed, m.summarized, m.tokens
     );
 
     let mut failed = false;
@@ -98,6 +98,7 @@ struct Measured {
     visible: f64,
     included: f64,
     listed: f64,
+    summarized: f64,
     tokens: f64,
     /// 取条目、建索引前后进程物理内存的差。
     memory: String,
@@ -164,7 +165,8 @@ async fn measure(
     );
 
     let (mut pack_times, mut search_times) = (Vec::new(), Vec::new());
-    let (mut included, mut listed, mut tokens, mut visible) = (0usize, 0usize, 0usize, 0usize);
+    let (mut included, mut listed, mut summarized) = (0usize, 0usize, 0usize);
+    let (mut tokens, mut visible) = (0usize, 0usize);
     for (i, visibility) in ids.iter().enumerate() {
         let t = Instant::now();
         let p = compile(&index, &req(i))?;
@@ -175,6 +177,7 @@ async fn measure(
         );
         included += p.included.len();
         listed += p.listed.len();
+        summarized += p.summarized.len();
         tokens += p.prefix_tokens + p.task_tokens;
         visible += index
             .corpus()
@@ -207,6 +210,7 @@ async fn measure(
         visible: visible as f64 / n,
         included: included as f64 / n,
         listed: listed as f64 / n,
+        summarized: summarized as f64 / n,
         tokens: tokens as f64 / n,
         memory,
     })

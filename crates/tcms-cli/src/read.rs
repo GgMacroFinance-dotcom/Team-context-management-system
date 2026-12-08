@@ -46,12 +46,13 @@ pub async fn get(repo: &Path, store: &Store, args: GetArgs) -> Result<()> {
         print!("{}", pack.text());
         notes.extend(pack.warnings.iter().cloned());
         eprintln!(
-            "\n—— 前缀约 {} token，按任务挑的部分约 {} token，预算 {}；全文 {} 条，目录 {} 条，没列出 {} 条；cursor {}",
+            "\n—— 前缀约 {} token，按任务挑的部分约 {} token，预算 {}；全文 {} 条，目录 {} 条（带摘要 {} 条），没列出 {} 条；cursor {}",
             pack.prefix_tokens,
             pack.task_tokens,
             pack.budget_tokens,
             pack.included.len(),
             pack.listed.len(),
+            pack.summarized.len(),
             pack.omitted,
             pack.cursor
         );
