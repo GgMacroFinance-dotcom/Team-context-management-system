@@ -2,6 +2,9 @@
 //! 写的 `context_propose`（只记下提议，人批准以后才写进 git）。
 //!
 //! 调用者是谁、能看哪些范围、能往哪些范围提，全由令牌决定（[`Identity`]）。看不到的条目和不存在的条目回答一样。
+//!
+//! `context_get`、`context_read` 顺手记下这个对话手上有哪些条目，`context_propose` 时抄进提议（[`crate::Holdings`]）。
+//! 对话是调用方在请求的 `_meta` 里写的 `tcms/conversation`，没写的按令牌记。
 
 use std::sync::Arc;
 
@@ -11,7 +14,7 @@ use serde_json::{Value, json};
 use tcms_core::{Kind, Scope, utc_today, valid_name};
 use tcms_pack::{MAX_SEEN, Request, Section, Seen, check_seen, compile};
 use tcms_search::{SearchOptions, Visibility};
-use tcms_store::{Identity, ItemRead};
+use tcms_store::{Identity, ItemRead, ProposalSeen};
 use tcms_write::{ProposeArgs, ProposeError, reach};
 
 use crate::Live;
@@ -191,12 +194,19 @@ pub fn to_result(out: Outcome) -> CallToolResult {
     }
 }
 
-/// 执行一个工具。工具名不认识时返回 `None`。
-pub async fn call(live: &Live, who: &Identity, name: &str, args: JsonObject) -> Option<Outcome> {
+/// 执行一个工具。`conversation` 是请求 `_meta` 里的对话 id（[`crate::conversation_id`]），没写时是 `None`。
+/// 工具名不认识时返回 `None`。
+pub async fn call(
+    live: &Live,
+    who: &Identity,
+    conversation: Option<&str>,
+    name: &str,
+    args: JsonObject,
+) -> Option<Outcome> {
     let args = Value::Object(args);
     Some(match name {
         "context_get" => match parse(args) {
-            Ok(a) => get(live, who, a),
+            Ok(a) => get(live, who, conversation, a),
             Err(e) => Err(e),
         },
         "context_search" => match parse(args) {
@@ -204,7 +214,7 @@ pub async fn call(live: &Live, who: &Identity, name: &str, args: JsonObject) -> 
             Err(e) => Err(e),
         },
         "context_read" => match parse(args) {
-            Ok(a) => read(live, who, a).await,
+            Ok(a) => read(live, who, conversation, a).await,
             Err(e) => Err(e),
         },
         "context_changes" => match parse(args) {
@@ -212,7 +222,7 @@ pub async fn call(live: &Live, who: &Identity, name: &str, args: JsonObject) -> 
             Err(e) => Err(e),
         },
         "context_propose" => match parse(args) {
-            Ok(a) => propose(live, who, a).await,
+            Ok(a) => propose(live, who, conversation, a).await,
             Err(e) => Err(e),
         },
         _ => return None,
@@ -238,7 +248,7 @@ struct GetArgs {
     seen: Option<Vec<Seen>>,
 }
 
-fn get(live: &Live, who: &Identity, a: GetArgs) -> Outcome {
+fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs) -> Outcome {
     if a.role != who.role {
         return Err(format!("role 和令牌不一致：这个令牌的岗位是 {}", who.role));
     }
@@ -294,6 +304,24 @@ fn get(live: &Live, who: &Identity, a: GetArgs) -> Outcome {
             .map(|i| i.id.as_str())
             .chain(full.map(String::as_str)),
     );
+    // 记下这个对话手上有什么：带了 seen 的是 seen_next，没带的从头记这次的 included。
+    match &pack.update {
+        Some(u) => live
+            .held()
+            .record_get(&who.token_id, conversation, &u.seen_next, false),
+        None => {
+            let included: Vec<Seen> = pack
+                .included
+                .iter()
+                .map(|i| Seen {
+                    id: i.id.clone(),
+                    revision: i.revision,
+                })
+                .collect();
+            live.held()
+                .record_get(&who.token_id, conversation, &included, true);
+        }
+    }
     if let Some(p) = &a.project {
         let scope = Scope::Project(p.clone());
         let any = project.is_some() && index.corpus().items().iter().any(|it| it.scope == scope);
@@ -336,7 +364,7 @@ struct ReadArgs {
     revision: Option<i32>,
 }
 
-async fn read(live: &Live, who: &Identity, a: ReadArgs) -> Outcome {
+async fn read(live: &Live, who: &Identity, conversation: Option<&str>, a: ReadArgs) -> Outcome {
     let missing = || format!("没有这一条：{}", a.id);
     // 数据库按令牌的范围拦一道（行级安全），这里再查一遍：现在这一版和要的那个版本当时所在的范围都要看得到。
     // 看不到和不存在回答一样。
@@ -358,6 +386,8 @@ async fn read(live: &Live, who: &Identity, a: ReadArgs) -> Outcome {
         return Err(missing());
     }
     live.record_uses(&who.role, [current.id.as_str()]);
+    live.held()
+        .record_read(&who.token_id, conversation, &version.id, version.revision);
     // 被哪条取代了（只说调用者看得到的）。
     let index = live.current();
     let superseded_by: Vec<&str> = index
@@ -406,9 +436,22 @@ async fn changes(live: &Live, who: &Identity, a: ChangesArgs) -> Outcome {
     serde_json::to_value(&out).map_err(internal)
 }
 
-async fn propose(live: &Live, who: &Identity, a: ProposeArgs) -> Outcome {
+async fn propose(
+    live: &Live,
+    who: &Identity,
+    conversation: Option<&str>,
+    a: ProposeArgs,
+) -> Outcome {
     let index = live.current();
-    match tcms_write::propose(live.store(), &index, who, a).await {
+    // 这个对话手上有什么（服务记的，不是 agent 说的）。服务重启以后、提议之前没取过包也没读过时没有。
+    let seen = live
+        .held()
+        .snapshot(&who.token_id, conversation)
+        .map(|items| ProposalSeen {
+            conversation: conversation.map(ToOwned::to_owned),
+            items,
+        });
+    match tcms_write::propose_with(live.store(), &index, who, a, seen).await {
         Ok(p) => serde_json::to_value(&p).map_err(internal),
         Err(ProposeError::Invalid(msg)) => Err(msg),
         Err(e) => Err(internal(e)),

@@ -6,7 +6,7 @@
 //! - [`promote`]：晋升，把一条岗位、团队、项目的条目提到更大的范围（一条换了范围的取代提议）。
 //! - [`promotion_candidates`]：系统找晋升候选，几个岗位（或团队、项目）都写了的相近条目，建议提到哪里；
 //!   [`used_candidates`]：最近用得多的岗位、团队、项目条目。
-//! - [`proposal_diff`]：给审核的人看批准以后差在哪里。
+//! - [`proposal_diff`]：给审核的人看批准以后差在哪里；[`held_view`]：提议时 agent 手上的目标条目和相近条目是哪一版。
 //! - [`edit_item`]：人在审核页里改单条的纯文本，和批准排在同一个提交队列里。
 //! - [`save_file`]：人在编辑器里整页保存一个文件（加条目、归档、排顺序、改几条），也排在这个队里。
 //! - [`add_asset`]：人在编辑器里上传图片、附件，放进上下文仓库的 `assets/`，一个文件一个提交，也排在这个队里。
@@ -39,8 +39,11 @@ pub use edit_item::{Committer, Edited, ItemEdit, edit_item};
 pub use ids::{AssignedId, IdsAssigned, assign_all, assign_since};
 pub use promote::{promote, promotion_targets, read_teams};
 pub use propose::{
-    Draft, MAX_OPEN_PER_AGENT, Proposal, ProposeArgs, ProposeError, item_id_of, propose, reach,
+    Draft, MAX_OPEN_PER_AGENT, Proposal, ProposeArgs, ProposeError, item_id_of, propose,
+    propose_with, reach,
 };
-pub use review::{DiffLine, diff, item_text, proposal_diff};
+pub use review::{
+    DiffLine, HeldLine, HeldView, diff, held_ids, held_view, item_text, proposal_diff,
+};
 pub use save_file::{PageItem, PageSave, PageSaved, save_file};
 pub use sync::{RemoteReport, sync};

@@ -15,8 +15,8 @@ use tcms_core::ItemId;
 use tcms_git::{Author, ContextRepo, FileEdit, Remote};
 use tcms_mcp::{HttpOptions, Live};
 use tcms_review::{ReviewOptions, Writer, router};
-use tcms_store::{Identity, NewToken, Store};
-use tcms_write::{ProposeArgs, propose};
+use tcms_store::{HeldFrom, HeldItem, Identity, NewToken, ProposalSeen, Store};
+use tcms_write::{ProposeArgs, propose, propose_with};
 use tower::ServiceExt;
 
 const RULE: &str = "ctx_01JDX4M6Q8AAAAAAAAAAAAAAAA";
@@ -515,6 +515,105 @@ async fn proposals_accept_and_reject() {
             .is_empty()
     );
 
+    f.store.drop_schema().await.unwrap();
+}
+
+/// 提议页上“提议时 agent 手上的”：目标条目和相近条目当时手上的版本、提议时的版本、现在的版本；
+/// 手上没有的、没带对话 id 的、没有记录的都写明。
+#[tokio::test]
+async fn proposal_shows_what_agent_held() {
+    let Some(f) = fixture().await else { return };
+    let index = f.live.current();
+    let with = |seen: Option<ProposalSeen>, v: Value| {
+        let args: ProposeArgs = serde_json::from_value(v).unwrap();
+        let (store, index, agent) = (f.store.clone(), index.clone(), f.agent.clone());
+        async move {
+            propose_with(&store, &index, &agent, args, seen)
+                .await
+                .unwrap()
+                .proposal_id
+        }
+    };
+    let item = |id: &str, revision: i32, from: HeldFrom| HeldItem {
+        id: id.to_owned(),
+        revision,
+        from,
+    };
+
+    // 对话 c1 手上有 MACRO 第 1 版（包里的）和读过的 LATER，提议改 MACRO。
+    let p1 = with(
+        Some(ProposalSeen {
+            conversation: Some("c1".to_owned()),
+            items: vec![
+                item(MACRO, 1, HeldFrom::Get),
+                item(LATER, 1, HeldFrom::Read),
+            ],
+        }),
+        json!({"action": "update", "item_id": MACRO, "draft": {"body": "CPI 用国家统计局的数，注明口径。"}, "reason": "补口径"}),
+    )
+    .await;
+    // 之后有人改了 MACRO（第 2 版）。
+    let r = post(
+        &f,
+        &format!("/api/items/{MACRO}/edit"),
+        json!({"base_revision": 1, "body": "CPI 用国家统计局的数，周报里注明。"}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    f.live.refresh().await.unwrap();
+    let d = get(&f, &format!("/api/proposals/{p1}")).await;
+    let h = &d["held"];
+    assert_eq!(h["recorded"], true, "{d}");
+    assert_eq!(h["conversation"], "c1");
+    assert_eq!(h["by_token"], false);
+    assert_eq!(h["total"], 2);
+    assert_eq!(
+        h["items"][0],
+        json!({"id": MACRO, "role": "target", "title": "宏观数据从哪里取", "held": 1, "from": "context_get",
+               "at_proposal": 1, "current": 2, "status": "active"})
+    );
+
+    // 没带对话 id：按令牌记的，标出来；相近的条目手上没有。
+    let p2 = with(
+        Some(ProposalSeen {
+            conversation: None,
+            items: vec![item(LATER, 1, HeldFrom::Read)],
+        }),
+        json!({"action": "create", "draft": {"title": "宏观数据从哪里取的口径", "body": "口径写全。", "kind": "fact", "tags": ["数据"]}, "reason": "口径"}),
+    )
+    .await;
+    let h = get(&f, &format!("/api/proposals/{p2}")).await["held"].clone();
+    assert_eq!(
+        (h["recorded"].clone(), h["by_token"].clone()),
+        (json!(true), json!(true))
+    );
+    assert_eq!(h["items"][0]["id"], MACRO, "{h}");
+    assert_eq!(h["items"][0]["role"], "conflict");
+    assert_eq!(h["items"][0]["held"], Value::Null);
+    assert_eq!(h["items"][0]["current"], 2);
+
+    // 没有记录（服务重启过、提议前什么都没取过）。
+    let p3 = agent_proposes(
+        &f,
+        json!({"action": "archive", "item_id": OLD, "reason": "2019 年的，过时了"}),
+    )
+    .await;
+    let h = get(&f, &format!("/api/proposals/{p3}")).await["held"].clone();
+    assert_eq!(h["recorded"], false);
+    assert_eq!(h["items"][0]["id"], OLD);
+    assert_eq!(h["items"][0]["held"], Value::Null);
+
+    // 页面脚本里有这一块（只用 textContent 写内容）。
+    let r = send(&f.app, "GET", "/review/app.js", None, None).await;
+    let js = String::from_utf8_lossy(&r.body);
+    assert!(
+        js.contains("提议时 agent 手上的") && js.contains("可能不准") && js.contains("没有记录")
+    );
     f.store.drop_schema().await.unwrap();
 }
 
@@ -1162,6 +1261,8 @@ async fn promote_from_item_page() {
     assert_eq!(d["proposal"]["proposer_name"], "王审核");
     assert_eq!(d["proposal"]["proposer_role"], "");
     assert_eq!(d["default_file"], "team-research/事实.md");
+    // 人发起的没有“提议时 agent 手上的”。
+    assert_eq!(d["held"], Value::Null);
 
     // 再批准一次才生效。
     let r = post(&f, &format!("/api/proposals/{id}/accept"), json!({})).await;

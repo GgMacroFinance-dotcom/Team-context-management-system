@@ -166,6 +166,12 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
   - 批准：可以改标题、正文再接受。新建默认写进 `<范围目录>/<类型的中文名>.md`（比如 `role-macro/记忆.md`），可以指定同范围的别的文件；取代默认插在旧的那条后面（范围不同时写进新范围的默认文件）。目标被归档或取代了，只能拒绝。`base_revision` 落后时停下来，审核的人看过现在的内容以后写明看过的版本号（`--over N`）才接受，可以同时给出合并后的正文。
   - 新建、取代写成的条目 id 用提议 id 里那串 ULID（`prop_X` 批准后是 `ctx_X`），提议时就告诉 agent。批准做到一半断了（提交了但没记下），再批准一次时认得出已经写进去了，只记下，不写第二遍。
   - 审核页第 5 步做了（见 6.4）。
+- 提议时记下 agent 手上有什么（2026-12-08，`ade-context.md` C6）：理由和证据是 agent 自己写的，审核的人看不出它提议时看的是哪一版、看没看到那条相近的。服务替它记下，是系统看到的，不是 agent 说的。
+  - 记什么：调 `context_get` 带了 `seen` 的，记返回的 `update.seen_next`（这才是模型手上的：I.P. 按任务挑的部分一个对话里不换）；没带的，从头记这次的 `included`（之前读过的清掉）；之后 `context_read` 读过的也记上（现在这一版或旧版本，最多 50 条，同一条只留最后一次）。同一条既在包里又读过的，以后发生的为准。
+  - 按对话分开：调用方在 MCP 请求的 `_meta` 里写 `tcms/conversation`（字符串，前后空白去掉，最多 200 字；I.P. 每个对话一个），`context_get`、`context_read` 和模型发起的 `context_propose` 都带上，工具参数不变。没写的按令牌记，一个令牌同时有几个对话时会记混。键里总带着令牌，别的令牌写同一个对话 id 碰不到这一份。
+  - 只记在进程内存里，不写库：stdio 是一个 agent 一个进程，HTTP 是一个服务，取包、读和提议在同一个进程里。最多记 1 万个对话、一共 50 万项，超了丢最久没用的对话。重启以后没有记录。
+  - `context_propose` 时把这个对话（或这个令牌）现在的那一份抄进提议的 `seen`：`{"conversation": 对话 id 或 null, "items": [{"id", "revision", "from": "context_get" 或 "context_read"}]}`，按 id 排；没有记录时为空。回给 agent 的结果里没有这一块。重复的提议返回原来那条，不改它的记录。人发起的晋升没有这一块。
+  - 给审核的人看：审核页的提议页和 `tcms proposals <id>` 多一块“提议时 agent 手上的”（6.4）。
 - 晋升（2026-11-24）的细节：
   - 晋升就是一条换了范围的取代提议：在更大的范围里写一条一样的（标题、正文、类型、标签、复核日期照抄），取代原来那条。agent 用 `context_propose` 的 `supersede` 本来就能往自己能写的范围里提。
   - 能提到哪里：岗位 → 它在 `teams.yaml` 里所在的团队，或者全公司；团队、项目 → 全公司。岗位不在 `teams.yaml` 里（或者没有这个文件）时只能提到全公司。
@@ -203,10 +209,13 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
   - 参数：数组，一项 `{"id": ..., "revision": ...}`，多出来的字段不看（上一次的 `included` 能原样传）。最多 2000 项；超了、id 不是条目 id、版本号小于 1 时报错（`isError` 和一句话）。工具描述里写明是给记着对话的程序用的，可以不写。
   - 返回的 `update`（只在带了 `seen` 时有）：`changed`（`id`、`seen_revision` 手上的版本号、`revision` 现在的）、`superseded`（`id`、`seen_revision`、`by` 取代它的条目、`revision` 那条现在的版本号）、`gone`（`id`、`revision` 手上的版本号）、`text`（追加用的一段，没有变化时是空串）、`tokens`（`text` 约多少 token）、`full`（`text` 里给了全文的条目 id）、`seen_next`（下次该传的，`[{"id", "revision"}]`，按 id 排）。
   - 不查库，`context_get` 照旧只在内存里那一份条目上算；服务不记会话。
+- 请求的 `_meta`（2026-12-08，`ade-context.md` C6，规则见第 5 节“提议时记下 agent 手上有什么”）：
+  - `tcms/conversation`：对话 id，字符串。`context_get`、`context_read`、`context_propose` 带上时，服务按对话记手上有哪些条目，提议时抄进提议；不带时按令牌记。不是字符串、空串当没带。工具的参数和返回都不变，模型不用知道。
+  - 别的 `_meta` 键不看。
 
 ### 6.2 命令行
 
-`tcms import <dir>`、`tcms reindex`、`tcms get ...`（和 `context_get` 一样，调试用；`--seen <JSON 文件>` 和 `seen` 参数一样，多打一段更新说明）、`tcms search ...`（和 `context_search` 一样）、`tcms proposals [<id>] [--status open|accepted|rejected|all]`（列表；写 id 时看一条：理由、证据、相近的条目、批准以后的差异）、`tcms accept <id> [--title] [--body-file] [--file] [--over N] [--note]`、`tcms reject <id> [--note]`、`tcms promote <id> [--to team:<团队>|org] --reason ...`（晋升，做成一条提议，见第 5 节）、`tcms suggest-promotions [--json]`（系统找的晋升候选：几个范围都写了的相近条目、用得多的条目，见第 5 节；`--json` 输出 `{"similar": [...], "used": [...]}`）、`tcms review-due [--within N]`（复核日期到了的生效条目，往后 N 天到期的也可以列）、`tcms token add|list|revoke`（给 agent 发令牌，`--reviewer` 发给审核的人；明文只显示一次）、`tcms serve [--stdio] [--sync-secs N] [--max-asset-mb N]`（`--max-asset-mb` 是编辑器里上传图片、附件的大小上限，默认 5）、`tcms sync`（和远端同步一次，见 6.5）、`tcms bench`。
+`tcms import <dir>`、`tcms reindex`、`tcms get ...`（和 `context_get` 一样，调试用；`--seen <JSON 文件>` 和 `seen` 参数一样，多打一段更新说明）、`tcms search ...`（和 `context_search` 一样）、`tcms proposals [<id>] [--status open|accepted|rejected|all]`（列表；写 id 时看一条：理由、证据、相近的条目、提议时 agent 手上的（第 5 节，6.4）、批准以后的差异）、`tcms accept <id> [--title] [--body-file] [--file] [--over N] [--note]`、`tcms reject <id> [--note]`、`tcms promote <id> [--to team:<团队>|org] --reason ...`（晋升，做成一条提议，见第 5 节）、`tcms suggest-promotions [--json]`（系统找的晋升候选：几个范围都写了的相近条目、用得多的条目，见第 5 节；`--json` 输出 `{"similar": [...], "used": [...]}`）、`tcms review-due [--within N]`（复核日期到了的生效条目，往后 N 天到期的也可以列）、`tcms token add|list|revoke`（给 agent 发令牌，`--reviewer` 发给审核的人；明文只显示一次）、`tcms serve [--stdio] [--sync-secs N] [--max-asset-mb N]`（`--max-asset-mb` 是编辑器里上传图片、附件的大小上限，默认 5）、`tcms sync`（和远端同步一次，见 6.5）、`tcms bench`。
 
 ### 6.3 Markdown 和导入
 
@@ -221,6 +230,7 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 
 - 在 `tcms serve`（HTTP）里，地址 `/review`。审核的人用自己的令牌登录：`tcms token add --reviewer --name 名字` 发的，只能登录审核页、连不了 MCP；agent 的令牌进不了审核页，所以 agent 批不了自己的提议。第一版审核的人能看、能处理所有范围。
 - 提议：列表按状态筛（默认待审核）；一条显示提议人、理由、证据、批准以后和现在差在哪里（按行），相近的条目展开后和提议的正文并排对照。接受、改了再接受（标题、正文、写进哪个文件、备注）、拒绝（写理由）和命令行的 `tcms accept`、`tcms reject` 规则一样；条目在提议之后被人改过时要勾上“看过现在的第 N 版”才接受；目标没了只能拒绝。
+- 提议时 agent 手上的（2026-12-08，`ade-context.md` C6）：agent 的提议页上多一块（人发起的晋升没有）。写明是服务记的、不是 agent 说的，对话 id 和手上一共几条；目标条目和相近的条目一条一行：提议时手上是第几版（包里的还是 `context_read` 读的）、提议时是第几版、现在是第几版。手上没有的标“手上没有”，手上那一版和提议时、现在的不一样的标“手上的不是最新的”。没带对话 id 的标“同一个令牌同时有几个对话时可能不准”；没有记录（服务重启过、提议之前没取过包也没读过、加这一块以前的提议）写“没有记录”。接口是 `proposals/{id}` 的 `held`：`recorded`、`conversation`、`by_token`、`total`、`items`（`id`、`role` 是 `target` 或 `conflict`、`title`、`held`、`from`、`at_proposal`、`current`、`status`），人发起的是 null。`tcms proposals <id>` 打印同样的一块，`--json` 里也有 `held`。
 - 待复核：复核日期到了的生效条目，日期早的在前，可以选往后 30、90 天内到期的。打开一条，看过以后改复核日期（或清空），保存。
 - 浏览：按范围、类型筛，带每个范围、类型的条数；可以全文检索（按全部范围）。一条显示元数据、正文、取代了谁、被谁取代。
 - 晋升（2026-11-24）：生效的岗位、团队、项目条目下面有“提到更大范围”，选范围、写理由，做成一条提议，跳到这条提议，再批准一次才生效（规则见第 5 节“晋升”）。
@@ -253,6 +263,7 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 - I.P. 给每个岗位配上本系统的 MCP 服务器，令牌里写岗位。
 - I.P. 拼系统提示词时，在组织规则之后调一次 `context_get`，把固定前缀放进去；按任务挑的那部分放在对话开头。
 - 对话中途条目变了（4.4，2026-12-08 本系统做了，I.P. 那边还没接）：每个对话记着 `seen`，第一轮是返回的 `included`，以后是 `update.seen_next`，每轮调 `context_get` 时带上；`update.text` 不空就追加成一条新消息，不改系统提示词和对话开头。
+- 提议记下 agent 手上有什么（第 5 节，2026-12-08 本系统做了，I.P. 那边还没接）：每个对话一个对话 id，调 `context_get` 和转发模型的 `context_read`、`context_propose` 时写进 MCP 请求的 `_meta`（`tcms/conversation`）；工具参数不变，模型不用知道。要先接上面那条（带 `seen`），记下的才是模型真正手上的。
 - 员工的 `kb_*` 工具（D-5 原设计）换成本系统的 `context_search`、`context_read`、`context_propose`。
 - I.P. 的岗位记忆（D-1）还在 I.P. 里，开了 `share_memory` 的岗位把对整个团队都成立的内容作为提议发过来（第 5 节“晋升”的最后一条）。
 

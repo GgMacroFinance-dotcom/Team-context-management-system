@@ -88,6 +88,8 @@ context/                    ← 一个普通的 git 仓库
 
 **agent 提议**：`context_propose` → PostgreSQL 的 `proposals` 表，状态 `open`。不动 git。提议 id 是 `prop_` 加 ULID。检查、脱敏、找矛盾、挡乱提见 `spec.md` 第 5 节（`crates/tcms-write/src/propose.rs`）。每个令牌没处理的提议数在一个事务里数（先锁住那个令牌的行），重复的内容靠 `content_hash` 上只管 `open` 的唯一索引挡。
 
+**提议时 agent 手上的**（`crates/tcms-mcp/src/held.rs`，2026-12-08，规则见 `spec.md` 第 5 节）：服务在内存里按（令牌，对话 id）记一份：最近一次 `context_get` 记下的（没带 `seen` 的 `included`，带了的 `seen_next`）和之后 `context_read` 读过的（最多 50 条）。对话 id 从请求的 `_meta` 里取（rmcp 把参数里的 `_meta` 挪到 `RequestContext.meta`，stdio 和 HTTP 都一样；HTTP 每个请求一个新的处理者，这一份放在共用的 `Live` 里）。一个互斥锁里改一个 `HashMap`，每次 `context_get` 多一次按包的大小复制；最多 1 万个对话、一共 50 万项（满了约 30 到 40 MB），超了丢最久没用的对话（找最旧的要扫一遍，只在满了以后新来对话时做）。`context_propose` 时取一份快照，和提议一起写进 `proposals.seen`；审核页和 `tcms proposals <id>` 按目标条目和相近条目取现在的版本对照（`tcms_write::held_view`）。不写库，重启以后没有。
+
 **人批准**：审核页或 `tcms accept <id>` → 进提交队列 → 先从远端拉（配了远端的话）→ 改文件、提交 → 推送（配了远端的话，见下面“远端”）。提交信息带上：
 
 ```text
@@ -207,7 +209,7 @@ Uploaded-by: 王审核（tok_01JDX4...）
   | --- | --- |
   | `items` | 条目索引：id、范围、类型、地位、标题、正文、属性、状态、版本号、所在文件、最后的提交 |
   | `item_versions` | 版本号对应的提交和内容哈希 |
-  | `proposals` | 提议 id（`prop_` 加 ULID）、动作、目标条目和当时的版本号、范围、类型、标题、正文、标签、复核日期、理由、证据、找到的矛盾（JSON）、内容哈希（`open` 的唯一）、抹了几处、提议的令牌和名字和岗位、状态（`open`、`accepted`、`rejected`）、提的时间、处理的时间和人和备注、写成的条目和提交 |
+  | `proposals` | 提议 id（`prop_` 加 ULID）、动作、目标条目和当时的版本号、范围、类型、标题、正文、标签、复核日期、理由、证据、找到的矛盾（JSON）、内容哈希（`open` 的唯一）、抹了几处、提议的令牌和名字和岗位、状态（`open`、`accepted`、`rejected`）、提的时间、处理的时间和人和备注、写成的条目和提交、提议时 agent 手上的条目 `seen`（JSON，可空：对话 id 和一串 id、版本号、从哪来的，服务在内存里记的；2026-12-08，迁移 `0013_proposal_seen.sql`，以前的提议为空） |
   | `changes` | 全局递增序号、条目 id、范围、版本号、提交、时间 |
   | `tokens` | 令牌 id（`tok_` 加 ULID）、种类（`agent` 或 `reviewer`）、名字、令牌的 SHA-256、岗位（只有 `agent` 有，约束保证）、团队、能声明的项目（`*` 是任何项目）、发的时间、过期时间、吊销时间。两种令牌互不通用：核对 MCP 的令牌只认 `agent`，审核页只认 `reviewer` |
   | `item_uses` | 条目被 agent 用了几次：条目 id、日期（UTC）、岗位、次数，一天一个岗位一行（2026-11-24，迁移 `0006_item_uses.sql`）。找用得多的晋升候选用（第 3 节），只留 90 天 |
@@ -338,6 +340,8 @@ Uploaded-by: 王审核（tok_01JDX4...）
 审核页（第 5 步）没有加新的基准：它的接口是人点一下调一次，不在热路径上；接受、改单条和 `tcms accept` 走同一个提交队列，批准的耗时已经在 `bench serve` 里量了。
 
 记下条目用了几次（2026-11-24）没有加新的基准：`context_get`、`context_read` 每次只多一次内存里的加一，写库在后台的循环里；`bench serve` 的往返已经含了它，加了以后量（普通账号）`context_get` 中位数 7.7 毫秒、p95 9.4 毫秒，`context_read` 中位数 0.8 毫秒、p95 1.0 毫秒，和以前差不多。找用得多的候选只多一次按 30 天汇总的查询，是人打开审核页时查的，不在热路径上。
+
+提议时记下 agent 手上有什么（2026-12-08，`ade-context.md` C6）也没有加新的基准：`context_get` 多一次在互斥锁里复制这次的 `included`（或 `seen_next`），`context_read` 多记一项，`context_propose` 多取一份快照、多写一列。同一台机器上先后跑 `bench serve`（超级用户）：加之前 `context_get` 中位数 9.1 毫秒、p95 14.2 毫秒，加了以后两次 9.3 / 14.7 毫秒和 8.3 / 11.2 毫秒，在波动以内；`context_propose` 中位数 1.5 到 1.9 毫秒。
 
 “空闲时内存 < 50 MB”是给第 3 步的常驻服务定的。2026-11-23 把 `tcms` 的内存分配器换成 jemalloc（开后台线程）以后达到了：1 万条换过 5 次索引、空闲 20 秒以后约 40 到 41 MB。其中约 15 到 16 MB 是程序和库映射进来的代码，条目和检索索引真正在用的约 12 MB（条目的结构体约 2 MB、字符串约 7 MB，tantivy 索引约 3 MB），剩下的约 12 MB 没再细分（运行时、数据库连接等）。
 

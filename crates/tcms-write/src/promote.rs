@@ -110,6 +110,8 @@ pub async fn promote(
         conflicts: serde_json::to_value(&conflicts).unwrap_or_default(),
         content_hash,
         redacted: i32::try_from(redacted).unwrap_or(i32::MAX),
+        // 人发起的，没有 agent 手上的条目。
+        seen: None,
     };
     save(store, by, &new).await
 }

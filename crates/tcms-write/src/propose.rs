@@ -8,7 +8,9 @@ use sha2::{Digest, Sha256};
 use tcms_core::edit::{Edit, ItemText, apply};
 use tcms_core::{ItemId, Kind, Scope, normalize_body, normalize_title, redact, valid_date};
 use tcms_search::{CorpusItem, SearchIndex, Visibility};
-use tcms_store::{ALL_PROJECTS, Action, Identity, NewProposal, ProposalRow, Proposed, Store};
+use tcms_store::{
+    ALL_PROJECTS, Action, Identity, NewProposal, ProposalRow, ProposalSeen, Proposed, Store,
+};
 
 use crate::conflicts::{Conflict, find_conflicts};
 
@@ -121,12 +123,23 @@ pub(crate) fn chars(s: &str) -> usize {
 const RULE_NOTE: &str =
     "规则只能人来改。可以提一条 decision 或 memory，写明建议怎么改、引用规则的 id";
 
-/// 提一条。`index` 是服务手上的那一份（找目标条目、找矛盾用）。
+/// 提一条。`index` 是服务手上的那一份（找目标条目、找矛盾用）。不记 agent 手上有什么，见 [`propose_with`]。
 pub async fn propose(
     store: &Store,
     index: &SearchIndex,
     who: &Identity,
     args: ProposeArgs,
+) -> Result<Proposal, ProposeError> {
+    propose_with(store, index, who, args, None).await
+}
+
+/// 提一条，同时把服务记的“agent 手上有哪些条目”抄进提议（`seen`，MCP 服务在内存里记的；没有记录时是 `None`）。
+pub async fn propose_with(
+    store: &Store,
+    index: &SearchIndex,
+    who: &Identity,
+    args: ProposeArgs,
+    held: Option<ProposalSeen>,
 ) -> Result<Proposal, ProposeError> {
     let action: Action = match args.action.parse() {
         Ok(a) => a,
@@ -356,6 +369,7 @@ pub async fn propose(
         conflicts: serde_json::to_value(&conflicts).unwrap_or_default(),
         content_hash: hash,
         redacted: redacted as i32,
+        seen: held,
     };
     save(store, who, &new).await
 }
