@@ -222,9 +222,11 @@ async fn measure_tidy(
         projects: Vec::new(),
     };
     let mut took = Vec::with_capacity(rounds);
-    for pick in memories.chunks_exact(15).take(rounds) {
+    for pick in memories.as_chunks::<15>().0.iter().take(rounds) {
         let mut steps: Vec<TidyStep> = pick[..10]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| TidyStep::Merge {
                 keep: StepRef::new(pair[0]),
                 merge: vec![StepRef::new(pair[1])],
