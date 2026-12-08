@@ -4,7 +4,8 @@
 #
 #   TCMS_DATABASE_URL=postgres://... scripts/review-demo.sh [目录] [端口]
 #
-# 用 schema tcms_demo（每次先用 psql 删掉重建），目录默认 ./tcms-demo（每次清空），端口默认 7351。
+# 用 schema tcms_demo（每次先用 psql 删掉重建；环境变量 TCMS_DEMO_SCHEMA 可以换一个），目录默认 ./tcms-demo（每次清空），
+# 端口默认 7351。
 # Ctrl-C 停服务。演示用的令牌写在目录里的 reviewer.txt、reviewer2.txt、agent.txt。
 set -euo pipefail
 
@@ -18,7 +19,8 @@ TCMS=${TCMS_BIN:-$ROOT/target/debug/tcms}
 rm -rf "$DIR"
 mkdir -p "$DIR/repo"
 DIR=$(cd "$DIR" && pwd)
-export TCMS_SCHEMA=tcms_demo TCMS_REPO=$DIR/repo TCMS_ACTOR=demo TCMS_GIT_EMAIL=review@example.com
+SCHEMA=${TCMS_DEMO_SCHEMA:-tcms_demo}
+export TCMS_SCHEMA=$SCHEMA TCMS_REPO=$DIR/repo TCMS_ACTOR=demo TCMS_GIT_EMAIL=review@example.com
 
 # 上下文仓库：一条规则、两条事实（一条过了复核日期）、一条团队的流程（也过了复核日期）。
 cd "$DIR/repo"
@@ -66,12 +68,34 @@ select period, value from cpi order by period desc limit 3;
 | --- | --- |
 | CPI | 每月 9 日 |
 MD
+# 宏观岗位的记忆 16 条（“可以整理的”用）：三组说的是同一件事（3 条、2 条、2 条），其余互不相近。
+# 一次最多归档 16 / 5 向上取整 = 4 条，三组都合并正好 4 条。
+memory() { printf '## %s\n<!-- ctx id=ctx_01JDX4M6Q8M0000000000000%s kind=memory -->\n%s\n\n' "$2" "$1" "$3"; }
+{
+  printf '# 记忆\n\n'
+  memory 01 '海关进出口数据在哪下载' '海关总署官网的数据在线查询。'
+  memory 02 '海关进出口数据的下载地址' '海关总署网站，统计数据栏目。'
+  memory 03 '进出口数据从海关下载' '每月中旬更新。'
+  memory 04 '会议纪要发到群里' '会后当天发。'
+  memory 05 '会议纪要要发到群里' '发到研究组的群。'
+  memory 06 '每周例会改到周二' '上午十点。'
+  memory 07 '例会改在周二' '原来是周一。'
+  memory 08 '王经理喜欢先看结论' '汇报先写结论再写过程。'
+  memory 09 '季度汇报用横版幻灯片' '模板在共享盘。'
+  memory 10 '客户名单放在共享盘' '只读，改的话找销售。'
+  memory 11 '报销单每月 25 日前交' '过了算下个月。'
+  memory 12 '新人入职先开通账号' '找 IT 开通邮箱和数据库。'
+  memory 13 '节假日值班表找行政' '每个假期前一周发。'
+  memory 14 '图表配色用公司模板' '不要用默认配色。'
+  memory 15 '打印机在三楼东侧' '彩色的在四楼。'
+  memory 16 '出差住宿标准问行政' '一线城市另算。'
+} > role-macro/记忆.md
 git add -A
 git commit -qm init
 cd "$DIR"
 
-command -v psql >/dev/null || { echo "要用 psql 删掉旧的 schema tcms_demo"; exit 1; }
-psql "$TCMS_DATABASE_URL" -qc "DROP SCHEMA IF EXISTS tcms_demo CASCADE" 2>/dev/null
+command -v psql >/dev/null || { echo "要用 psql 删掉旧的 schema $SCHEMA"; exit 1; }
+psql "$TCMS_DATABASE_URL" -qc "DROP SCHEMA IF EXISTS $SCHEMA CASCADE" 2>/dev/null
 "$TCMS" reindex >/dev/null
 secret() { python3 -c 'import json,sys; print(json.load(sys.stdin)["secret"])'; }
 "$TCMS" token add --name "I.P. 宏观" --role macro --json | secret > agent.txt
