@@ -23,6 +23,7 @@ const DATA: &str = "ctx_01JDX4M6Q8DDDDDDDDDDDDDDDD";
 const Q4: &str = "ctx_01JDX4M6Q8EEEEEEEEEEEEEEEE";
 const Q1: &str = "ctx_01JDX4M6Q8FFFFFFFFFFFFFFFF";
 const NEW: &str = "ctx_01JDX4M6Q8GGGGGGGGGGGGGGGG";
+const LONG: &str = "ctx_01JDX4M6Q8HHHHHHHHHHHHHHHH";
 const NOWHERE: &str = "ctx_01JDX4M6Q8ZZZZZZZZZZZZZZZZ";
 
 async fn store() -> Option<Store> {
@@ -490,6 +491,219 @@ async fn records_item_uses() {
     assert!(
         get(RULE).is_none() && get(DATA).is_none() && get(NOWHERE).is_none(),
         "{uses:?}"
+    );
+    client.cancel().await.unwrap();
+    f.store.drop_schema().await.unwrap();
+}
+
+/// 长条目分段读（`docs/ade-context.md` 4.4，C2）：一段一段接着读，拼起来和全文一样；按字切，多字节的字不切坏；
+/// 不写 max_chars、offset 时和以前一样，只多 total_chars、next_offset；offset 超过长度时是空的一段；
+/// 读旧版本也能分段；用到了只在从头读的那次记。
+#[tokio::test]
+async fn read_in_segments() {
+    let Some(f) = fixture().await else { return };
+    let file = |body: &str| format!("## 一条长的\n<!-- ctx id={LONG} kind=reference -->\n{body}");
+    let v1: String = (0..300)
+        .map(|i| format!("第 {i} 行：周报用表格😀，CPI 注明来源。\n"))
+        .collect();
+    f.repo
+        .commit(
+            &[put("role-macro/长的.md", &file(&v1))],
+            "加一条长的",
+            &Author::default(),
+        )
+        .unwrap();
+    tcms_index::reindex(&f.repo, &f.store, false).await.unwrap();
+    let client = connect_stream(&f.live, &f.macro_token).await;
+
+    // 不写 max_chars、offset：全文，字段和以前一样，只多两个。
+    let r = call(&client, "context_read", json!({"id": LONG})).await;
+    let full = ok(&r).clone();
+    let body = full["body"].as_str().unwrap().to_owned();
+    let total = body.chars().count();
+    assert_eq!(body.trim(), v1.trim());
+    assert!(total > 5000 && body.len() > total);
+    assert_eq!(full["total_chars"], total);
+    assert!(full["next_offset"].is_null());
+    let mut keys: Vec<&str> = full
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "body",
+            "commit",
+            "id",
+            "kind",
+            "latest_revision",
+            "next_offset",
+            "owner",
+            "review_by",
+            "revision",
+            "scope",
+            "status",
+            "superseded_by",
+            "supersedes",
+            "tags",
+            "title",
+            "total_chars"
+        ]
+    );
+    // 短的条目也一样：一次读完。
+    let r = call(&client, "context_read", json!({"id": WEEKLY})).await;
+    let weekly = ok(&r);
+    let n = weekly["body"].as_str().unwrap().chars().count();
+    assert_eq!(weekly["total_chars"], n);
+    assert!(weekly["next_offset"].is_null());
+
+    // 一段 7 个字接着读（中文 3 字节、表情 4 字节，段的边界常落在多字节的字上），拼起来和全文一样。
+    // 第一次不写 offset，以后用 next_offset。
+    let mut parts: Vec<String> = Vec::new();
+    let mut offset: Option<u64> = None;
+    loop {
+        let mut a = json!({"id": LONG, "max_chars": 7});
+        if let Some(o) = offset {
+            a["offset"] = json!(o);
+        }
+        let r = call(&client, "context_read", a).await;
+        let v = ok(&r);
+        assert_eq!(v["total_chars"], total);
+        for k in ["id", "revision", "latest_revision", "title", "commit"] {
+            assert_eq!(v[k], full[k], "{k}");
+        }
+        let part = v["body"].as_str().unwrap();
+        parts.push(part.to_owned());
+        match v["next_offset"].as_u64() {
+            Some(next) => {
+                assert_eq!(part.chars().count(), 7);
+                assert_eq!(next, offset.unwrap_or(0) + 7);
+                offset = Some(next);
+            }
+            None => {
+                assert!(v["next_offset"].is_null());
+                assert!((1..=7).contains(&part.chars().count()));
+                break;
+            }
+        }
+    }
+    assert_eq!(parts.len(), total.div_ceil(7));
+    assert_eq!(parts.concat(), body);
+
+    // 用到了：整条读的一次、分段从头读的一次；接着读的那些不记。
+    let today = tcms_core::utc_today();
+    f.live.flush_uses().await.unwrap();
+    let uses = f.store.recent_uses(&today, 30).await.unwrap();
+    assert_eq!(
+        uses.iter().find(|u| u.item_id == LONG).map(|u| u.uses),
+        Some(2),
+        "{uses:?}"
+    );
+
+    // offset 按字数，不按字节：正好读出一个表情，和它前后各一个字。
+    let at = body.chars().position(|c| c == '😀').unwrap();
+    let r = call(
+        &client,
+        "context_read",
+        json!({"id": LONG, "offset": at, "max_chars": 1}),
+    )
+    .await;
+    assert_eq!(ok(&r)["body"], "😀");
+    assert_eq!(ok(&r)["next_offset"], at + 1);
+    let r = call(
+        &client,
+        "context_read",
+        json!({"id": LONG, "offset": at - 1, "max_chars": 3}),
+    )
+    .await;
+    let around: String = body.chars().skip(at - 1).take(3).collect();
+    assert_eq!(ok(&r)["body"], around.as_str());
+    // 只写 offset：读到结尾。
+    let r = call(
+        &client,
+        "context_read",
+        json!({"id": LONG, "offset": total - 5}),
+    )
+    .await;
+    let tail: String = body.chars().skip(total - 5).collect();
+    assert_eq!(ok(&r)["body"], tail.as_str());
+    assert!(ok(&r)["next_offset"].is_null());
+    // offset 正好在结尾、超过长度：空的一段，没有下一段。
+    for o in [total, total + 100] {
+        let r = call(
+            &client,
+            "context_read",
+            json!({"id": LONG, "offset": o, "max_chars": 10}),
+        )
+        .await;
+        let v = ok(&r);
+        assert_eq!(
+            (v["body"].as_str(), v["total_chars"].as_u64()),
+            (Some(""), Some(total as u64))
+        );
+        assert!(v["next_offset"].is_null());
+    }
+    // 参数不对的；看不到的和不存在的照旧回答一样。
+    let r = call(&client, "context_read", json!({"id": LONG, "max_chars": 0})).await;
+    assert!(err_text(&r).contains("max_chars 要大于 0"));
+    let r = call(&client, "context_read", json!({"id": LONG, "offset": -1})).await;
+    assert!(err_text(&r).starts_with("参数不对"));
+    for id in [DATA, NOWHERE] {
+        let r = call(
+            &client,
+            "context_read",
+            json!({"id": id, "max_chars": 5, "offset": 3}),
+        )
+        .await;
+        assert_eq!(err_text(&r), format!("没有这一条：{id}"));
+    }
+
+    // 改了以后读旧版本，一样能分段。
+    f.repo
+        .commit(
+            &[put("role-macro/长的.md", &file("改短了。\n"))],
+            "改短",
+            &Author::default(),
+        )
+        .unwrap();
+    tcms_index::reindex(&f.repo, &f.store, false).await.unwrap();
+    let mut old = String::new();
+    let mut offset = 0;
+    loop {
+        let r = call(
+            &client,
+            "context_read",
+            json!({"id": LONG, "revision": 1, "offset": offset, "max_chars": 1000}),
+        )
+        .await;
+        let v = ok(&r);
+        assert_eq!(
+            (v["revision"].as_i64(), v["latest_revision"].as_i64()),
+            (Some(1), Some(2))
+        );
+        assert_eq!(v["total_chars"], total);
+        old.push_str(v["body"].as_str().unwrap());
+        match v["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(old, body);
+    let r = call(
+        &client,
+        "context_read",
+        json!({"id": LONG, "max_chars": 1000}),
+    )
+    .await;
+    let v = ok(&r);
+    assert_eq!(v["revision"], 2);
+    assert!(v["next_offset"].is_null());
+    assert_eq!(
+        v["total_chars"],
+        v["body"].as_str().unwrap().chars().count()
     );
     client.cancel().await.unwrap();
     f.store.drop_schema().await.unwrap();
