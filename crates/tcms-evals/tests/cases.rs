@@ -58,6 +58,7 @@ fn pack(case: &Case) -> (Vec<String>, Vec<String>) {
             task: case.task_text(),
             budget_tokens: case.budget_tokens,
             today: "2026-12-08",
+            seen: None,
         },
     )
     .unwrap();

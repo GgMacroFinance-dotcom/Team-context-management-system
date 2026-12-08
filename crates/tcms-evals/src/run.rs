@@ -258,8 +258,8 @@ async fn drive(case: &Case, ctx: &RunContext, sandbox: &Sandbox, rec: &mut Recor
         };
         if !turn.before.is_empty() {
             sandbox.apply(&turn.before).await?;
-            // 照 docs/ade-context.md 4.2 写的：带上 seen 再取一次，更新说明不空就追加成一条新消息，
-            // 不动系统提示词和对话开头。C3 还没合进来，这段没跑过；C3 合进来以后按那时的接口核对。
+            // 照 docs/spec.md 4.4（C3）：带上 seen 再取一次，更新说明不空就追加成一条新消息，
+            // 不动系统提示词和对话开头。
             if case.mode == Mode::Ip && case.requires.contains(&Requirement::Seen) {
                 let mut args = get_args.clone();
                 args["seen"] = seen.clone();

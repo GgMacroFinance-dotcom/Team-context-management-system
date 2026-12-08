@@ -496,6 +496,134 @@ async fn records_item_uses() {
     f.store.drop_schema().await.unwrap();
 }
 
+/// 带 seen 调 context_get：对话开头以后改了、被取代、换了范围看不到的，拼成一段更新说明；
+/// 照 seen_next 再传一次不再说；给了全文的算用到一次。
+#[tokio::test]
+async fn update_for_seen_items() {
+    let Some(f) = fixture().await else { return };
+    let client = connect_stream(&f.live, &f.macro_token).await;
+    let r = call(
+        &client,
+        "context_get",
+        json!({"role": "macro", "project": "q4", "task": "写 Q4 的周报"}),
+    )
+    .await;
+    let first = ok(&r).clone();
+    assert!(first.get("update").is_none(), "没带 seen 时没有 update");
+    // 上一次的 included 原样传回去（多出来的 section 不看）。
+    let included = first["included"].clone();
+    let had = ids(&first, "included");
+    for id in [RULE, WEEKLY, MACRO, Q4] {
+        assert!(had.iter().any(|x| x == id), "{id}：{had:?}");
+    }
+
+    // 对话开头以后：MACRO 改了，WEEKLY 被 NEW 取代。
+    f.repo
+        .commit(
+            &[
+                put("role-macro/数据源.md", &format!("## 宏观数据从哪里取\n<!-- ctx id={MACRO} kind=fact -->\nCPI 改用 FRED 的数，周报里注明。\n")),
+                put("team-research/周报.md", &format!("## 周报用表格\n<!-- ctx id={WEEKLY} kind=procedure -->\n周报用表格，日期写全。\n\n## 周报改用图\n<!-- ctx id={NEW} kind=procedure supersedes={WEEKLY} -->\n周报用图，不用表格。\n")),
+            ],
+            "改一条、取代一条",
+            &Author::default(),
+        )
+        .unwrap();
+    tcms_index::reindex(&f.repo, &f.store, false).await.unwrap();
+    assert!(f.live.refresh().await.unwrap().is_some());
+    f.live.flush_uses().await.unwrap();
+
+    // 这次没声明项目：Q4 看不到了，和归档了一样算“没了”。任务谁都不命中，用到的只算更新说明里的全文。
+    let r = call(
+        &client,
+        "context_get",
+        json!({"role": "macro", "task": "zzz", "seen": included}),
+    )
+    .await;
+    let v = ok(&r).clone();
+    let u = &v["update"];
+    assert_eq!(
+        u["changed"],
+        json!([{"id": MACRO, "seen_revision": 1, "revision": 2}])
+    );
+    assert_eq!(
+        u["superseded"],
+        json!([{"id": WEEKLY, "seen_revision": 1, "by": NEW, "revision": 1}])
+    );
+    assert_eq!(u["gone"], json!([{"id": Q4, "revision": 1}]));
+    assert_eq!(u["full"], json!([MACRO, NEW]));
+    let text = u["text"].as_str().unwrap();
+    assert!(text.starts_with(tcms_pack::UPDATE_HEAD), "{text}");
+    assert!(text.contains("CPI 改用 FRED 的数"), "{text}");
+    assert!(text.contains(&format!("\n[{NEW} r1 · procedure · team:research]\n")));
+    assert!(text.contains(&format!("- {Q4} r1 不再生效")));
+    assert!(!text.contains(DATA) && !text.contains(Q1));
+    let next = u["seen_next"].clone();
+    assert_eq!(
+        next,
+        json!([
+            {"id": RULE, "revision": 1},
+            {"id": MACRO, "revision": 2},
+            {"id": NEW, "revision": 1},
+        ])
+    );
+    // 包头写明以后来的更新为准。
+    assert!(v["prefix"].as_str().unwrap().contains("团队上下文有更新"));
+
+    // 照 seen_next 再传：同一件事不再说。
+    let r = call(
+        &client,
+        "context_get",
+        json!({"role": "macro", "task": "zzz", "seen": next}),
+    )
+    .await;
+    let u = &ok(&r)["update"];
+    assert_eq!(u["text"], "");
+    assert_eq!(u["seen_next"], next);
+
+    // 给了全文的算用到一次。
+    f.live.flush_uses().await.unwrap();
+    let uses = f
+        .store
+        .recent_uses(&tcms_core::utc_today(), 30)
+        .await
+        .unwrap();
+    let count = |id: &str| uses.iter().find(|u| u.item_id == id).map(|u| u.uses);
+    assert_eq!(count(NEW), Some(1), "{uses:?}");
+    assert_eq!(
+        count(MACRO),
+        Some(2),
+        "第一次按任务挑中一次，更新说明一次：{uses:?}"
+    );
+
+    // seen 最多 2000 项，id 要是条目 id。
+    let many: Vec<Value> = (0..2001)
+        .map(|i| json!({"id": format!("ctx_01JDX4M6Q8{i:016}"), "revision": 1}))
+        .collect();
+    let r = call(
+        &client,
+        "context_get",
+        json!({"role": "macro", "task": "zzz", "seen": many}),
+    )
+    .await;
+    assert!(err_text(&r).contains("seen 最多 2000 项"));
+    let r = call(
+        &client,
+        "context_get",
+        json!({"role": "macro", "task": "zzz", "seen": [{"id": "[ctx_x]\n", "revision": 1}]}),
+    )
+    .await;
+    assert!(err_text(&r).contains("seen 里的 id 不对"));
+    let r = call(
+        &client,
+        "context_get",
+        json!({"role": "macro", "task": "zzz", "seen": [{"id": MACRO}]}),
+    )
+    .await;
+    assert!(err_text(&r).contains("参数不对"));
+    client.cancel().await.unwrap();
+    f.store.drop_schema().await.unwrap();
+}
+
 /// 长条目分段读（`docs/ade-context.md` 4.4，C2）：一段一段接着读，拼起来和全文一样；按字切，多字节的字不切坏；
 /// 不写 max_chars、offset 时和以前一样，只多 total_chars、next_offset；offset 超过长度时是空的一段；
 /// 读旧版本也能分段；用到了只在从头读的那次记。

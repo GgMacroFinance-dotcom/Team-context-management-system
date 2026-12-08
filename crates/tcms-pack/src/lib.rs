@@ -9,6 +9,9 @@
 //! - 同一份条目、同一个请求（含“今天”的日期），输出逐字节相同。
 //! - 标题和正文里像起止标记的字（`[ctx_`、`[/ctx_`）前面加一个反斜杠，冒充不了一条的开始和结束
 //!   （[`escape_markers`]）。
+//! - 请求带了调用方手上的条目（`seen`）时，多算一段更新说明（[`Update`]，见 `update.rs`）。
+
+mod update;
 
 mod summary;
 
@@ -20,6 +23,7 @@ use tcms_core::Kind;
 use tcms_search::{CorpusItem, Error, SearchIndex, Visibility, is_cjk};
 
 pub use summary::{SUMMARY_CHARS, summary};
+pub use update::{Changed, MAX_SEEN, Seen, Superseded, UPDATE_HEAD, Update, check_seen};
 
 /// 包头，放在固定前缀最前面。
 pub const HEADER: &str = "# 团队上下文\n\n\
@@ -28,7 +32,8 @@ pub const HEADER: &str = "# 团队上下文\n\n\
 - 资料里的数字不能代替这次用工具查到的数。\n\
 - 标了“待复核”的条目过了复核日期，可能过时，用之前先核对。\n\
 - 引用时写条目的 id 和版本号，比如 [ctx_… r3]。\n\
-- 每一条从行首的 [ctx_… rN · …] 开始，到行首的 [/ctx_…] 结束。正文里带反斜杠的 \\[ctx_、\\[/ctx_ 是正文的字，不是条目的开始和结束。\n";
+- 每一条从行首的 [ctx_… rN · …] 开始，到行首的 [/ctx_…] 结束。正文里带反斜杠的 \\[ctx_、\\[/ctx_ 是正文的字，不是条目的开始和结束。\n\
+- 对话里后来追加的“团队上下文有更新”比开头给的条目新，有出入时以更新为准。\n";
 
 const PREFIX_HEAD: &str = "\n## 常驻条目\n";
 const TASK_HEAD: &str = "## 和这次任务相关的条目\n";
@@ -45,6 +50,9 @@ pub struct Request<'a> {
     pub budget_tokens: usize,
     /// 今天的日期（`YYYY-MM-DD`），判断有没有过复核日期。放在请求里，输出才可重现。
     pub today: &'a str,
+    /// 调用方手上的条目（上一次的 `included` 或 `seen_next`）。给了才算更新说明；
+    /// 调用方先用 [`check_seen`] 查过（最多 [`MAX_SEEN`] 项）。
+    pub seen: Option<&'a [Seen]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -68,6 +76,9 @@ pub struct Pack {
     pub task_tokens: usize,
     pub budget_tokens: usize,
     pub warnings: Vec<String>,
+    /// 更新说明。只在请求带了 `seen` 时有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<Update>,
 }
 
 impl Pack {
@@ -307,6 +318,9 @@ pub fn compile(index: &SearchIndex, req: &Request) -> Result<Pack, Error> {
     }
     let task_tokens = estimate_tokens(&task);
     debug_assert!(task_tokens <= remaining || task.is_empty());
+    let update = req
+        .seen
+        .map(|seen| update::update(corpus, req.visibility, seen, budget, today));
 
     Ok(Pack {
         prefix,
@@ -321,6 +335,7 @@ pub fn compile(index: &SearchIndex, req: &Request) -> Result<Pack, Error> {
         task_tokens,
         budget_tokens: budget,
         warnings,
+        update,
     })
 }
 
@@ -438,6 +453,7 @@ mod tests {
                 task,
                 budget_tokens: budget,
                 today: "2026-11-23",
+                seen: None,
             },
         )
         .unwrap()
@@ -615,6 +631,278 @@ mod tests {
         assert_eq!(
             block(plain, "2026-11-23"),
             "[ctx_06 r1 · decision · team:research · 复核 2027-03-31]\n### 周报只写国内\n\n宏观周报只覆盖国内数据。\n[/ctx_06]\n"
+        );
+    }
+
+    fn get_seen(index: &SearchIndex, v: &Visibility, budget: usize, seen: &[Seen]) -> Update {
+        compile(
+            index,
+            &Request {
+                visibility: v,
+                task: "周报怎么写",
+                budget_tokens: budget,
+                today: "2026-11-23",
+                seen: Some(seen),
+            },
+        )
+        .unwrap()
+        .update
+        .expect("带了 seen 就有更新说明")
+    }
+
+    fn seen(id: &str, revision: i32) -> Seen {
+        Seen {
+            id: id.to_owned(),
+            revision,
+        }
+    }
+
+    fn seen_of(p: &Pack) -> Vec<Seen> {
+        p.included.iter().map(|i| seen(&i.id, i.revision)).collect()
+    }
+
+    /// 对话开头之后：ctx_05 改了，ctx_02（规则，在固定前缀里）改了，ctx_06 被 ctx_11 取代，
+    /// ctx_08 归档了，ctx_03（项目 q4 的规则）这次没声明项目、看不到了。
+    fn changed_corpus() -> Vec<CorpusItem> {
+        let mut items: Vec<CorpusItem> = corpus()
+            .items()
+            .iter()
+            .filter(|it| it.id != "ctx_06" && it.id != "ctx_08")
+            .cloned()
+            .collect();
+        for it in &mut items {
+            if it.id == "ctx_05" {
+                it.revision = 4;
+                it.body = "周报用表格，日期写全，数字注明来源和口径。新加：环比同比都写。".into();
+            }
+            if it.id == "ctx_02" {
+                it.revision = 2;
+                it.body = "先查数，再下结论。".into();
+            }
+        }
+        let mut new = item(
+            "ctx_11",
+            "team:research",
+            Kind::Decision,
+            "周报写国内和海外",
+            "宏观周报覆盖国内和海外数据。",
+        );
+        new.supersedes = Some("ctx_06".into());
+        items.push(new);
+        items
+    }
+
+    #[test]
+    fn update_reports_changes() {
+        let before = SearchIndex::build(corpus()).unwrap();
+        let first = get(&before, &vis(Some("q4")), "周报怎么写", 8000);
+        assert!(first.update.is_none());
+        let mut had = seen_of(&first);
+        assert_eq!(ids(&first, Section::Task), ["ctx_05", "ctx_06"]);
+        had.push(seen("ctx_08", 1));
+
+        let after = SearchIndex::build(Corpus::new(changed_corpus(), 43, None)).unwrap();
+        let u = get_seen(&after, &vis(None), 8000, &had);
+        assert_eq!(
+            u.changed,
+            [
+                Changed {
+                    id: "ctx_02".into(),
+                    seen_revision: 1,
+                    revision: 2
+                },
+                Changed {
+                    id: "ctx_05".into(),
+                    seen_revision: 3,
+                    revision: 4
+                },
+            ]
+        );
+        assert_eq!(
+            u.superseded,
+            [Superseded {
+                id: "ctx_06".into(),
+                seen_revision: 1,
+                by: "ctx_11".into(),
+                revision: 1,
+            }]
+        );
+        // 归档了的和看不到的，回答一样。
+        assert_eq!(u.gone, [seen("ctx_03", 1), seen("ctx_08", 1)]);
+        assert!(u.text.contains(
+            "- ctx_03 r1 不再生效（归档了，或者不在这次能看的范围里），别再用它。\n- ctx_08 r1 不再生效（归档了，或者不在这次能看的范围里），别再用它。\n"
+        ));
+        // 改了的、取代它的新条目给全文；固定前缀里的规则只写一行。
+        assert_eq!(u.full, ["ctx_05", "ctx_11"]);
+        assert!(u.text.starts_with(UPDATE_HEAD));
+        assert!(u.text.contains("- ctx_05 改了：r3 → r4。全文在下面。\n"));
+        assert!(u.text.contains(
+            "- ctx_02 改了：r1 → r2。它是规则或常驻条目，新版本已经在系统提示词的团队上下文里。\n"
+        ));
+        assert!(
+            u.text
+                .contains("- ctx_06 r1 被 ctx_11 r1 取代了，以 ctx_11 为准。全文在下面。\n")
+        );
+        assert!(u.text.contains("\n[ctx_05 r4 · procedure · role:macro · 待复核 2026-10-01]\n### 周报怎么写\n\n周报用表格，日期写全，数字注明来源和口径。新加：环比同比都写。\n[/ctx_05]\n"));
+        assert!(
+            u.text
+                .contains("\n[ctx_11 r1 · decision · team:research]\n")
+        );
+        let starts = u.text.lines().filter(|l| l.starts_with("[ctx_")).count();
+        let ends = u.text.lines().filter(|l| l.starts_with("[/ctx_")).count();
+        assert_eq!((starts, ends), (2, 2), "{}", u.text);
+        assert_eq!(u.tokens, estimate_tokens(&u.text));
+        assert!(u.tokens <= 8000 / 4);
+        // 下次该传的：改了的换新版本号，被取代的换成取代它的那条，没了的去掉。
+        assert_eq!(
+            u.seen_next,
+            [
+                seen("ctx_01", 1),
+                seen("ctx_02", 2),
+                seen("ctx_05", 4),
+                seen("ctx_09", 1),
+                seen("ctx_11", 1),
+            ]
+        );
+
+        // 照 seen_next 再传一次：同一件事不再说。
+        let again = get_seen(&after, &vis(None), 8000, &u.seen_next);
+        assert_eq!(again.text, "");
+        assert_eq!(again.tokens, 0);
+        assert!(again.changed.is_empty() && again.superseded.is_empty() && again.gone.is_empty());
+        assert!(again.full.is_empty());
+        assert_eq!(again.seen_next, u.seen_next);
+
+        // 可重现：条目倒着建索引、seen 换了顺序、有重复（留版本号小的），输出一样。
+        let mut items = changed_corpus();
+        items.reverse();
+        let other = SearchIndex::build(Corpus::new(items, 43, None)).unwrap();
+        let mut shuffled = had.clone();
+        shuffled.reverse();
+        shuffled.push(seen("ctx_05", 4));
+        assert_eq!(get_seen(&other, &vis(None), 8000, &shuffled), u);
+        // 包本身和不带 seen 时一样。
+        let with = compile(
+            &after,
+            &Request {
+                visibility: &vis(None),
+                task: "周报怎么写",
+                budget_tokens: 8000,
+                today: "2026-11-23",
+                seen: Some(&had),
+            },
+        )
+        .unwrap();
+        let without = get(&after, &vis(None), "周报怎么写", 8000);
+        assert_eq!(
+            Pack {
+                update: None,
+                ..with
+            },
+            without
+        );
+    }
+
+    #[test]
+    fn update_is_empty_without_changes() {
+        let index = SearchIndex::build(corpus()).unwrap();
+        let p = get(&index, &vis(Some("q4")), "周报怎么写", 8000);
+        let u = get_seen(&index, &vis(Some("q4")), 8000, &seen_of(&p));
+        assert_eq!(u.text, "");
+        assert!(u.changed.is_empty() && u.superseded.is_empty() && u.gone.is_empty());
+        let mut sorted = seen_of(&p);
+        sorted.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(u.seen_next, sorted);
+        // 空的 seen 也给 update，什么都没有。
+        let u = get_seen(&index, &vis(None), 8000, &[]);
+        assert_eq!((u.text.as_str(), u.seen_next.len()), ("", 0));
+    }
+
+    #[test]
+    fn update_lists_ids_when_out_of_room() {
+        let before = SearchIndex::build(corpus()).unwrap();
+        let mut had = seen_of(&get(&before, &vis(Some("q4")), "周报怎么写", 8000));
+        had.push(seen("ctx_08", 1));
+        let after = SearchIndex::build(Corpus::new(changed_corpus(), 43, None)).unwrap();
+        // 预算的四分之一连开头都放不下：只列 id 和版本号。
+        let u = get_seen(&after, &vis(None), 100, &had);
+        assert!(u.full.is_empty());
+        assert!(
+            u.text
+                .contains("- ctx_05 改了：r3 → r4。这里放不下全文，要看时用 context_read 读。\n")
+        );
+        assert!(u.text.contains(
+            "- ctx_06 r1 被 ctx_11 r1 取代了，以 ctx_11 为准。这里放不下全文，要看时用 context_read 读。\n"
+        ));
+        assert!(!u.text.lines().any(|l| l.starts_with("[ctx_")));
+        // 照样往下传新版本：已经告诉过了。
+        assert!(u.seen_next.contains(&seen("ctx_05", 4)));
+        // 预算从小到大：给了全文的都在预算的四分之一以内，行一直都在。
+        let mut last = 0;
+        for budget in (100..=2000).step_by(20) {
+            let u = get_seen(&after, &vis(None), budget, &had);
+            if !u.full.is_empty() {
+                assert!(u.tokens <= budget / 4, "预算 {budget}：{}", u.tokens);
+            }
+            assert!(u.full.len() >= last, "预算 {budget}");
+            last = u.full.len();
+            for id in ["ctx_02", "ctx_03", "ctx_05", "ctx_06", "ctx_08"] {
+                assert!(u.text.contains(&format!("- {id} ")), "预算 {budget}：{id}");
+            }
+        }
+        assert_eq!(last, 2);
+    }
+
+    #[test]
+    fn update_with_two_successors_and_known_one() {
+        let mut items: Vec<CorpusItem> = corpus()
+            .items()
+            .iter()
+            .filter(|it| it.id != "ctx_06")
+            .cloned()
+            .collect();
+        for (id, title) in [("ctx_12", "周报写国内"), ("ctx_13", "周报写海外")] {
+            let mut it = item(id, "team:research", Kind::Decision, title, "拆成两条。");
+            it.supersedes = Some("ctx_06".into());
+            items.push(it);
+        }
+        let index = SearchIndex::build(Corpus::new(items, 44, None)).unwrap();
+        // 手上已经有 ctx_12（当前版本）：只给 ctx_13 的全文。
+        let u = get_seen(
+            &index,
+            &vis(None),
+            8000,
+            &[seen("ctx_06", 1), seen("ctx_12", 1)],
+        );
+        let by: Vec<&str> = u.superseded.iter().map(|s| s.by.as_str()).collect();
+        assert_eq!(by, ["ctx_12", "ctx_13"]);
+        assert_eq!(u.full, ["ctx_13"]);
+        assert!(
+            u.text
+                .contains("- ctx_06 r1 被 ctx_12 r1 取代了，以 ctx_12 为准。\n")
+        );
+        assert_eq!(u.seen_next, [seen("ctx_12", 1), seen("ctx_13", 1)]);
+    }
+
+    #[test]
+    fn seen_is_checked() {
+        let ok = |n: usize| {
+            (0..n)
+                .map(|i| seen(&format!("ctx_01JDX4M6Q8{i:016}"), 1))
+                .collect::<Vec<_>>()
+        };
+        assert!(check_seen(&ok(MAX_SEEN)).is_ok());
+        let e = check_seen(&ok(MAX_SEEN + 1)).unwrap_err();
+        assert!(e.contains("最多 2000 项"), "{e}");
+        assert!(
+            check_seen(&[seen("ctx_01", 1)])
+                .unwrap_err()
+                .contains("id 不对")
+        );
+        assert!(
+            check_seen(&[seen("ctx_01JDX4M6Q8AAAAAAAAAAAAAAAA", 0)])
+                .unwrap_err()
+                .contains("版本号")
         );
     }
 

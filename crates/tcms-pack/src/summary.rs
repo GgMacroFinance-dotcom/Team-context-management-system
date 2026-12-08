@@ -153,6 +153,7 @@ mod tests {
                 task,
                 budget_tokens: budget,
                 today: "2026-11-23",
+                seen: None,
             },
         )
         .unwrap()

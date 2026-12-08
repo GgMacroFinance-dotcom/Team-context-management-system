@@ -90,6 +90,10 @@ enum Command {
         /// 今天的日期（YYYY-MM-DD），用来判断有没有过复核日期。默认是今天（UTC）。
         #[arg(long)]
         today: Option<String>,
+        /// 手上已有的条目：一个 JSON 文件，内容是 [{"id": ..., "revision": ...}, ...]（上一次 --json 输出里的
+        /// included 或 update.seen_next），和 context_get 的 seen 一样。写了就多给一段更新说明。
+        #[arg(long)]
+        seen: Option<PathBuf>,
         /// 用 JSON 输出（前缀、按任务挑的部分、放了哪些条目、cursor）。
         #[arg(long)]
         json: bool,
@@ -335,6 +339,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             task,
             budget,
             today,
+            seen,
             json,
         } => {
             let store = connect(&cli.schema).await?;
@@ -347,6 +352,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 task,
                 budget,
                 today,
+                seen,
                 json,
             };
             read::get(&cli.repo, &store, args).await?;
