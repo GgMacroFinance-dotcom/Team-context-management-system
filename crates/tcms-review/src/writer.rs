@@ -14,7 +14,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tcms_git::{Author, ContextRepo, Remote, RemoteError};
 use tcms_store::Store;
-use tcms_write::{AcceptOptions, Committer, ItemEdit, PageSave, RemoteReport, WriteError};
+use tcms_write::{
+    AcceptOptions, Committer, ItemEdit, PageSave, RemoteReport, TidyOutcome, WriteError,
+};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::Error;
@@ -355,6 +357,9 @@ async fn run(
                 "path": done.path,
                 "already_applied": done.already_applied,
                 "remote": done.remote,
+                // 整理提议：每一步做没做、为什么跳过，和一句话的摘要。
+                "tidy": done.tidy,
+                "tidy_summary": done.tidy.as_ref().map(TidyOutcome::summary),
             }))
         }
         Job::Edit {

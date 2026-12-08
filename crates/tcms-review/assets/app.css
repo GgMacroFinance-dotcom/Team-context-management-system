@@ -166,6 +166,18 @@ h1.section { margin-top: 36px; }
 /* 晋升的理由是一两句话，不用正文那么高的框。 */
 textarea.reason { min-height: 72px; font-family: inherit; font-size: inherit; }
 
+/* 可以整理的：每个范围一节，每组一块，每条前面一个“留这条”的单选；整理提议页一步一行，前面一个勾。 */
+.tidy-scope { margin-bottom: 28px; }
+.tidy-group { display: grid; gap: 8px; margin-bottom: 8px; }
+label.tidy-item { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+label.tidy-item input, ol.tidy-steps input { margin-top: 4px; flex: none; }
+.tidy-item .title { font-weight: 500; }
+.tidy-item .meta, .tidy-item .excerpt { display: block; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+ol.tidy-steps { padding-left: 24px; margin: 0; }
+ol.tidy-steps li { margin: 8px 0; overflow-wrap: anywhere; }
+ol.tidy-steps label { display: flex; gap: 8px; align-items: flex-start; }
+ol.tidy-steps .note { margin: 4px 0 0; }
+
 
 /* 整个文件按块显示（web/editor 打包的编辑器，E0 只读）。 */
 .item-section { margin-bottom: 16px; }

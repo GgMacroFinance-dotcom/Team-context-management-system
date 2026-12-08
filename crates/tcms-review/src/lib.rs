@@ -10,6 +10,9 @@
 //! - `/collab/{条目 id}`：多人同时改一条（`docs/editor.md` E5），WebSocket，连上以后第一条消息给令牌。
 //! - `/hooks/push`：远端推送的 webhook（[`push_hook`]，配了 `TCMS_WEBHOOK_SECRET` 和远端时才有），签名对了马上同步一次。
 //!
+//! 可以整理的（`GET /api/tidy`）：系统找的同一范围里相近的记忆；`POST /api/tidy` 做成一条整理提议，提议页
+//! （`GET /api/proposals/{id}` 的 `tidy`）列出每一步、标出批准时会跳过的，接受时可以带 `skip` 去掉几步。
+//!
 //! 第一版审核的人能看、能处理所有范围。
 
 mod api;
@@ -110,6 +113,7 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         )
         .route("/api/assets/{name}", get(api::asset))
         .route("/api/promotions", get(api::promotions))
+        .route("/api/tidy", get(api::tidy).post(api::propose_tidy))
         .route("/api/remote", get(api::remote))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
