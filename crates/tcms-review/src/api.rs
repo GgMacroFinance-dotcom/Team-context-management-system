@@ -1,6 +1,6 @@
 //! 审核页用的 JSON 接口。出错时回 `{"error": "一句话", "code": "...", "current": 版本号?}`。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -16,8 +16,8 @@ use tcms_search::{SearchOptions, Visibility};
 use tcms_store::{Identity, ItemRow, ProposalRow, Reviewer};
 use tcms_write::{
     AcceptOptions, Conflict, ItemEdit, MIN_USE_DAYS, MIN_USES, PageItem, PageSave, ProposeError,
-    USE_WINDOW_DAYS, default_path, promotion_candidates, promotion_targets, proposal_diff,
-    read_teams, used_candidates,
+    StepResult, TidyArgs, USE_WINDOW_DAYS, default_path, promotion_candidates, promotion_targets,
+    proposal_diff, read_teams, tidy_candidates, tidy_ops, tidy_preview, used_candidates,
 };
 
 use crate::AppState;
@@ -27,6 +27,8 @@ use crate::writer::write_error;
 const MAX_LIST: usize = 500;
 /// 晋升候选一次最多列几组。
 const MAX_CANDIDATES: usize = 50;
+/// 整理候选一次最多列几组（所有范围加起来）。
+const MAX_TIDY_GROUPS: usize = 50;
 
 #[derive(Debug)]
 pub(crate) struct ApiError {
@@ -211,6 +213,9 @@ pub(crate) async fn proposal(State(state): State<AppState>, Path(id): Path<Strin
     let Some(p) = store.get_proposal(&id).await.map_err(store_error)? else {
         return Err(not_found("条提议", &id));
     };
+    if p.action == "tidy" {
+        return tidy_proposal(state, p).await;
+    }
     let current: Option<ItemRow> = match &p.item_id {
         Some(item) => store.get_item(item).await.map_err(store_error)?,
         None => None,
@@ -273,6 +278,9 @@ pub(crate) struct AcceptBody {
     /// 看过的是现在的第几版（条目在提议之后被人改过时）。
     over: Option<i32>,
     note: Option<String>,
+    /// 整理提议：去掉这几步再批准（从 1 数）。
+    #[serde(default)]
+    skip: Vec<usize>,
 }
 
 pub(crate) async fn accept(
@@ -292,9 +300,115 @@ pub(crate) async fn accept(
         note: given(b.note),
         // 远端由写入线程填。
         remote: None,
-        skip: Vec::new(),
+        skip: b.skip,
     };
     state.writer.accept(id, opts).await.map(Json)
+}
+
+/// 一条整理提议（`docs/spec.md` 第 5 节“整理”）：每一步。待审核时照索引里现在的样子算好批准时哪几步会跳过、为什么
+/// （`done` 为假的那几步，`reason` 是原因）；处理过的只列步骤，做了哪几步写在提交信息里。
+async fn tidy_proposal(state: AppState, p: ProposalRow) -> ApiResult {
+    let steps: Vec<StepResult> = if p.status == "open" {
+        tidy_preview(state.live.store(), &p)
+            .await
+            .map_err(write_error)?
+    } else {
+        tidy_ops(&p)
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, op)| StepResult {
+                step: i + 1,
+                op,
+                done: true,
+                reason: None,
+            })
+            .collect()
+    };
+    Ok(Json(json!({
+        "proposal": p,
+        "tidy": {"steps": steps},
+        "promotion": null,
+        "current": null,
+        "stale": false,
+        "diff": [],
+        "conflicts": [],
+        "default_file": null,
+    })))
+}
+
+/// 系统找的整理候选（`docs/spec.md` 第 5 节“整理”）：同一个范围里相近的记忆，每组建议留哪条，写明这个范围一次最多归档几条。
+/// 组里有条目已经在一条待审核的整理提议里时，带上那条提议的 id（`pending`），网页上不再给选。
+pub(crate) async fn tidy(State(state): State<AppState>) -> ApiResult {
+    let index = state.live.current();
+    let corpus = index.corpus();
+    let all = tidy_candidates(corpus);
+    let open = state
+        .live
+        .store()
+        .list_proposals(Some("open"))
+        .await
+        .map_err(store_error)?;
+    let mut waiting: HashMap<String, &str> = HashMap::new();
+    for p in open.iter().filter(|p| p.action == "tidy") {
+        for op in tidy_ops(p).unwrap_or_default() {
+            for it in op.items() {
+                waiting.entry(it.id.clone()).or_insert(&p.id);
+            }
+        }
+    }
+    let total: usize = all.iter().map(|s| s.groups.len()).sum();
+    let mut left = MAX_TIDY_GROUPS;
+    let mut scopes = Vec::new();
+    for s in &all {
+        if left == 0 {
+            break;
+        }
+        let groups: Vec<Value> = s
+            .groups
+            .iter()
+            .take(left)
+            .map(|g| {
+                let pending = g.items.iter().find_map(|it| waiting.get(&it.id));
+                json!({"keep": g.keep, "items": g.items, "pending": pending})
+            })
+            .collect();
+        left -= groups.len();
+        scopes.push(json!({
+            "scope": s.scope, "memories": s.memories, "max_archive": s.max_archive, "groups": groups,
+        }));
+    }
+    Ok(Json(json!({
+        "total": total,
+        "limit": MAX_TIDY_GROUPS,
+        "commit": corpus.commit,
+        "scopes": scopes,
+    })))
+}
+
+/// 人发起一条整理提议：提议人是审核的人（岗位空着），进待审核的列表，要再批准一次才生效。
+/// 请求体和 `tcms_write::TidyArgs` 一样：`{scope, reason, steps: [{op: "merge", keep: {id, revision}, merge: [...]},
+/// {op: "archive", id, revision, reason}]}`。版本号是人看到的，和现在的不一样就挡下。
+pub(crate) async fn propose_tidy(
+    State(state): State<AppState>,
+    Extension(who): Extension<Reviewer>,
+    payload: Result<Json<TidyArgs>, JsonRejection>,
+) -> ApiResult {
+    let args = body(payload)?;
+    let index = state.live.current();
+    let by = Identity {
+        token_id: who.token_id.clone(),
+        name: who.name.clone(),
+        // 岗位空着：是人提的，不是哪个岗位的 agent。
+        role: String::new(),
+        team: None,
+        projects: Vec::new(),
+    };
+    match tcms_write::propose_tidy(state.live.store(), index.corpus(), &args, &by).await {
+        Ok(p) => Ok(Json(json!(p))),
+        Err(ProposeError::Invalid(m)) => Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid", m)),
+        Err(ProposeError::Store(e)) => Err(store_error(e)),
+    }
 }
 
 #[derive(Deserialize)]

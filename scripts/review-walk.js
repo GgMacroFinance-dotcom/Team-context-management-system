@@ -1,4 +1,5 @@
-// 在浏览器里把审核页点一遍：登录、看提议、接受、改了再接受、拒绝、待复核、浏览、改单条。
+// 在浏览器里把审核页点一遍：登录、看提议、接受、改了再接受、拒绝、待复核、浏览、改单条、
+// 可以整理的（挑留哪条、做成整理提议、打开时标出会跳过的步骤、勾掉一步再批准）。
 // 对着 scripts/review-demo.sh 搭的演示数据点（会改数据，再点一遍前重新跑那个脚本）。要装 Playwright 和 Chromium：
 //
 //   node scripts/review-walk.js http://127.0.0.1:7351 tcms-demo/reviewer.txt tcms-demo/agent.txt [截图目录]
@@ -9,6 +10,17 @@ const reviewer = fs.readFileSync(tokenFile, 'utf8').trim();
 const agent = fs.readFileSync(agentFile, 'utf8').trim();
 const log = (...a) => console.log(...a);
 function check(cond, msg) { if (!cond) { throw new Error('没通过：' + msg); } log('✓ ' + msg); }
+// 演示数据里宏观岗位的记忆（review-demo.sh）：1 到 3、4 到 5、6 到 7 各是一组相近的。
+const MEM = (n) => `ctx_01JDX4M6Q8M0000000000000${String(n).padStart(2, '0')}`;
+async function api(method, p, body) {
+  const r = await fetch(base + p, {
+    method,
+    headers: { Authorization: `Bearer ${reviewer}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(`${method} ${p}：${r.status} ${await r.text()}`);
+  return r.json();
+}
 
 (async () => {
   const browser = await chromium.launch();
@@ -134,6 +146,47 @@ function check(cond, msg) { if (!cond) { throw new Error('没通过：' + msg); 
   await page.waitForFunction(() => document.querySelectorAll('.list li').length === 1);
   check((await page.textContent('.list .row .title')) === 'PMI 的口径', '全文检索“非制造业”找到刚改过的那条');
   await shot('10-items');
+
+  // 可以整理的：同一个范围里相近的记忆，每组挑留哪条，做成一条整理提议。
+  await page.click('nav a[data-tab=tidy]');
+  await page.waitForSelector('.tidy-group');
+  const groups = await page.$$eval('.tidy-group', (els) => els.map((e) => e.querySelectorAll('.tidy-item:not(.tidy-none)').length));
+  check(groups.join(',') === '3,2,2', `role:macro 里找出 3 组相近的记忆（${groups.join('、')} 条）`);
+  check((await page.textContent('section.tidy-scope h2')).includes('一次最多归档 4 条'), '写明这个范围有几条记忆、一次最多归档几条');
+  check(await page.isChecked(`.tidy-group[data-group="0"] input[value="${MEM(1)}"]`), '每组默认勾上建议留下的那条');
+  await shot('12-tidy');
+  // 第一组留第 3 条（不是建议的那条），其余照默认。
+  await page.check(`.tidy-group[data-group="0"] input[value="${MEM(3)}"]`);
+  await page.click('section.tidy-scope button.tidy-submit');
+  await page.waitForSelector('.tidy-step');
+  check((await page.textContent('.note.ok')).includes('已做成一条整理提议'), '点一下做成整理提议，跳到这条提议');
+  check((await page.textContent('h1')).includes('整理 role:macro 的记忆：合并 3 组'), `标题是摘要：${await page.textContent('h1')}`);
+  const steps = await page.$$eval('.tidy-step', (els) => els.map((e) => e.textContent));
+  check(steps.length === 3 && steps[0].includes('进出口数据从海关下载') && steps[0].includes('海关进出口数据在哪下载'), '列出每一步，第一步留的是挑的那条');
+  const tidyUrl = page.url();
+
+  // 提议之后人改了第三组里的一条（走改单条的接口）：再打开时第 3 步标成会跳过，勾不上。
+  const m7 = await api('GET', `/api/items/${MEM(7)}`);
+  await api('POST', `/api/items/${MEM(7)}/edit`, { base_revision: m7.item.revision, body: '原来是周一，现在改到周二。' });
+  await page.goto('about:blank');
+  await page.goto(tidyUrl);
+  await page.waitForSelector('.tidy-step[data-step="3"] .skip-reason');
+  check((await page.textContent('.tidy-step[data-step="3"] .skip-reason')).includes('第 2 版'), '版本号对不上的那步打开时就标出会跳过，写明为什么');
+  check(await page.isDisabled('.tidy-step[data-step="3"] input.step-on') && !(await page.isChecked('.tidy-step[data-step="3"] input.step-on')), '会跳过的那步勾不上');
+  check(await page.isChecked('.tidy-step[data-step="1"] input.step-on') && await page.isChecked('.tidy-step[data-step="2"] input.step-on'), '能做的几步默认勾上');
+  await shot('13-tidy-proposal');
+  // 勾掉第 2 步再批准。
+  await page.uncheck('.tidy-step[data-step="2"] input.step-on');
+  check((await page.textContent('#tidy-accept')).includes('1 步'), '按钮写明接受几步');
+  await page.click('#tidy-accept');
+  await page.waitForSelector('.note.ok');
+  const done = await page.textContent('.note.ok');
+  check(done.includes('合并了 1 组（并掉 2 条）') && done.includes('跳过 2 步') && done.includes('审核的人去掉了这一步'), `批准以后给一份摘要：${done}`);
+  check((await page.textContent('.badges')).includes('已接受'), '整理提议变成已接受');
+  await shot('14-tidy-accepted');
+  const st = async (n) => (await api('GET', `/api/items/${MEM(n)}`)).item.status;
+  check(await st(3) === 'active' && await st(1) === 'archived' && await st(2) === 'archived', '留下的那条还在，并进去的两条归档了');
+  check(await st(4) === 'active' && await st(5) === 'active' && await st(6) === 'active', '勾掉的、跳过的那几步没动');
 
   // 窄屏。
   await page.setViewportSize({ width: 390, height: 800 });
