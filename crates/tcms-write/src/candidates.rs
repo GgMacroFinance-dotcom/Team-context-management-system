@@ -254,6 +254,183 @@ pub fn used_candidates(
     out
 }
 
+/// 一个范围里可以整理的记忆（[`tidy_candidates`]）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TidyCandidates {
+    pub scope: String,
+    /// 这个范围里生效的记忆有几条。
+    pub memories: usize,
+    /// 一次最多归档几条（五分之一，向上取整，至少 1 条）。
+    pub max_archive: usize,
+    /// 相近的几组，每组至少两条。
+    pub groups: Vec<TidyGroup>,
+}
+
+/// 一组相近的记忆，建议留一条、其余并进去。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TidyGroup {
+    /// 建议留下的那条：最近改过的（一样新时取 id 小的）。人可以换。
+    pub keep: String,
+    /// 按 id 排。
+    pub items: Vec<TidyItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TidyItem {
+    pub id: String,
+    pub title: String,
+    pub revision: i32,
+    pub path: String,
+    /// 正文的开头（最多 [`EXCERPT_CHARS`] 字），挑留哪条时对照着看。
+    pub excerpt: String,
+}
+
+/// 可以整理的候选里正文给多少字。
+pub const EXCERPT_CHARS: usize = 120;
+
+/// 系统找的整理候选（`docs/spec.md` 第 5 节“整理”）：同一范围里相近的记忆连成一组（相近的算法和找晋升候选一样：
+/// 标题的词重合一半以上，或标签相近），只看 `memory`。组多的范围在前；范围里大的组在前。确定性的。
+pub fn tidy_candidates(corpus: &Corpus) -> Vec<TidyCandidates> {
+    let items: Vec<&tcms_search::CorpusItem> = corpus
+        .items()
+        .iter()
+        .filter(|it| it.kind == tcms_core::Kind::Memory)
+        .collect();
+    let n = items.len();
+    let scopes: Vec<String> = items.iter().map(|it| it.scope.to_string()).collect();
+    let title_terms: Vec<BTreeSet<String>> = items.iter().map(|it| terms(&it.title)).collect();
+    let tags: Vec<BTreeSet<&str>> = items.iter().map(|it| tag_set(&it.tags)).collect();
+    // 倒排：（范围，是不是标签，词或标签）→ 条目的下标，从小到大。只在同一个范围里比。
+    let mut postings: HashMap<(&str, bool, &str), Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        for t in &title_terms[i] {
+            postings.entry((&scopes[i], false, t)).or_default().push(i);
+        }
+        for g in &tags[i] {
+            postings.entry((&scopes[i], true, g)).or_default().push(i);
+        }
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    let (mut term_hits, mut tag_hits) = (vec![0usize; n], vec![0usize; n]);
+    let mut touched: Vec<usize> = Vec::new();
+    for i in 0..n {
+        touched.clear();
+        for (is_tag, keys) in [
+            (
+                false,
+                title_terms[i]
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+            ),
+            (true, tags[i].iter().copied().collect()),
+        ] {
+            for key in keys {
+                for &j in postings
+                    .get(&(scopes[i].as_str(), is_tag, key))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    if j <= i {
+                        continue;
+                    }
+                    if term_hits[j] == 0 && tag_hits[j] == 0 {
+                        touched.push(j);
+                    }
+                    if is_tag {
+                        tag_hits[j] += 1;
+                    } else {
+                        term_hits[j] += 1;
+                    }
+                }
+            }
+        }
+        for &j in &touched {
+            let s = score(
+                term_hits[j],
+                title_terms[i].len(),
+                title_terms[j].len(),
+                tag_hits[j],
+                tags[i].len(),
+                tags[j].len(),
+            );
+            term_hits[j] = 0;
+            tag_hits[j] = 0;
+            if similar(s) {
+                let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                if a != b {
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let mut memories: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in &scopes {
+        *memories.entry(s).or_default() += 1;
+    }
+    let mut by_scope: BTreeMap<&str, Vec<TidyGroup>> = BTreeMap::new();
+    for members in groups.into_values().filter(|m| m.len() >= 2) {
+        let keep = members
+            .iter()
+            .copied()
+            .max_by(|&a, &b| {
+                items[a]
+                    .updated_ms
+                    .cmp(&items[b].updated_ms)
+                    .then_with(|| items[b].id.cmp(&items[a].id))
+            })
+            .expect("至少两条");
+        let mut list: Vec<TidyItem> = members
+            .iter()
+            .map(|&i| TidyItem {
+                id: items[i].id.clone(),
+                title: items[i].title.clone(),
+                revision: items[i].revision,
+                path: items[i].path.clone(),
+                excerpt: items[i].body.chars().take(EXCERPT_CHARS).collect(),
+            })
+            .collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        by_scope
+            .entry(&scopes[members[0]])
+            .or_default()
+            .push(TidyGroup {
+                keep: items[keep].id.clone(),
+                items: list,
+            });
+    }
+    let mut out: Vec<TidyCandidates> = by_scope
+        .into_iter()
+        .map(|(scope, mut groups)| {
+            groups.sort_by(|a, b| {
+                b.items
+                    .len()
+                    .cmp(&a.items.len())
+                    .then_with(|| a.items[0].id.cmp(&b.items[0].id))
+            });
+            let n = memories[scope];
+            TidyCandidates {
+                scope: scope.to_owned(),
+                memories: n,
+                max_archive: crate::tidy::max_archive(n),
+                groups,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.groups
+            .len()
+            .cmp(&a.groups.len())
+            .then_with(|| a.scope.cmp(&b.scope))
+    });
+    out
+}
+
 /// 几个岗位都在 `teams.yaml` 的同一个团队里时提到那个团队，别的都提到全公司。
 fn target(scopes: &BTreeSet<&Scope>, teams: Option<&Teams>) -> Scope {
     let mut team = None;
@@ -465,6 +642,84 @@ mod tests {
         // 已经在相近的那几组里的不再列。
         let c = used_candidates(&corpus, Some(&teams), &uses, &HashSet::from(["ctx_u1"]));
         assert_eq!(c[0].item.id, "ctx_u3");
+    }
+
+    #[test]
+    fn similar_memories_in_one_scope() {
+        let mut items = vec![
+            // 宏观岗位：三条连成一组（A 像 B、B 像 C），两条标签一样的一组。
+            item(
+                "ctx_m1",
+                "role:macro",
+                Kind::Memory,
+                "统计局的数据怎么取",
+                &[],
+            ),
+            item("ctx_m2", "role:macro", Kind::Memory, "统计局的数据", &[]),
+            item("ctx_m3", "role:macro", Kind::Memory, "统计局数据", &["x"]),
+            item("ctx_m4", "role:macro", Kind::Memory, "周报格式", &["周报"]),
+            item("ctx_m5", "role:macro", Kind::Memory, "排版要求", &["周报"]),
+            item("ctx_m6", "role:macro", Kind::Memory, "不相干的一条", &[]),
+            // 别的类型、别的范围不算。
+            item(
+                "ctx_f1",
+                "role:macro",
+                Kind::Fact,
+                "统计局的数据怎么取",
+                &[],
+            ),
+            item(
+                "ctx_d1",
+                "role:data",
+                Kind::Memory,
+                "统计局的数据怎么取",
+                &[],
+            ),
+            // 全公司的记忆也能整理。
+            item("ctx_o1", "org", Kind::Memory, "报销流程", &[]),
+            item("ctx_o2", "org", Kind::Memory, "报销的流程", &[]),
+        ];
+        items[1].updated_ms = 5;
+        let corpus = Corpus::new(items, 1, None);
+        let c = tidy_candidates(&corpus);
+        // （范围，几条记忆，最多归档几条，[（建议留的，组里的几条）]）
+        type Found<'a> = (&'a str, usize, usize, Vec<(&'a str, Vec<&'a str>)>);
+        let got: Vec<Found<'_>> = c
+            .iter()
+            .map(|s| {
+                (
+                    s.scope.as_str(),
+                    s.memories,
+                    s.max_archive,
+                    s.groups
+                        .iter()
+                        .map(|g| {
+                            (
+                                g.keep.as_str(),
+                                g.items.iter().map(|i| i.id.as_str()).collect(),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "role:macro",
+                    6,
+                    2,
+                    vec![
+                        // 最近改过的建议留下；一样新时取 id 小的。
+                        ("ctx_m2", vec!["ctx_m1", "ctx_m2", "ctx_m3"]),
+                        ("ctx_m4", vec!["ctx_m4", "ctx_m5"]),
+                    ]
+                ),
+                ("org", 2, 1, vec![("ctx_o1", vec!["ctx_o1", "ctx_o2"])]),
+            ]
+        );
+        assert_eq!(tidy_candidates(&corpus), c);
     }
 
     #[test]

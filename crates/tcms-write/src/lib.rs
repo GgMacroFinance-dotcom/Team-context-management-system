@@ -6,6 +6,8 @@
 //! - [`promote`]：晋升，把一条岗位、团队、项目的条目提到更大的范围（一条换了范围的取代提议）。
 //! - [`promotion_candidates`]：系统找晋升候选，几个岗位（或团队、项目）都写了的相近条目，建议提到哪里；
 //!   [`used_candidates`]：最近用得多的岗位、团队、项目条目。
+//! - [`propose_tidy`]：整理提议，一次合并、归档一个范围里的一批 `memory`（人发起）；[`tidy_candidates`]：系统找的
+//!   整理候选，同一范围里相近的记忆；[`tidy_preview`]：批准时哪几步会跳过。批准还是走 [`accept`]。
 //! - [`proposal_diff`]：给审核的人看批准以后差在哪里。
 //! - [`edit_item`]：人在审核页里改单条的纯文本，和批准排在同一个提交队列里。
 //! - [`save_file`]：人在编辑器里整页保存一个文件（加条目、归档、排顺序、改几条），也排在这个队里。
@@ -25,14 +27,16 @@ mod propose;
 mod review;
 mod save_file;
 mod sync;
+mod tidy;
 
 pub use accept::{AcceptOptions, Accepted, WriteError, accept, default_path, reject};
 pub use asset::{
     ASSET_DIR, AssetAdded, add_asset, asset_path, image_type, is_asset_path, safe_name,
 };
 pub use candidates::{
-    CandidateItem, MIN_USE_DAYS, MIN_USES, PromotionCandidate, USE_WINDOW_DAYS, UsedCandidate,
-    promotion_candidates, used_candidates,
+    CandidateItem, EXCERPT_CHARS, MIN_USE_DAYS, MIN_USES, PromotionCandidate, TidyCandidates,
+    TidyGroup, TidyItem, USE_WINDOW_DAYS, UsedCandidate, promotion_candidates, tidy_candidates,
+    used_candidates,
 };
 pub use conflicts::{Conflict, find_conflicts};
 pub use edit_item::{Committer, Edited, ItemEdit, edit_item};
@@ -44,3 +48,7 @@ pub use propose::{
 pub use review::{DiffLine, diff, item_text, proposal_diff};
 pub use save_file::{PageItem, PageSave, PageSaved, save_file};
 pub use sync::{RemoteReport, sync};
+pub use tidy::{
+    ArchiveReason, MAX_TIDY_STEPS, OpItem, StepRef, StepResult, TidyArgs, TidyOp, TidyOutcome,
+    TidyProposal, TidyStep, max_archive, propose_tidy, tidy_ops, tidy_preview,
+};

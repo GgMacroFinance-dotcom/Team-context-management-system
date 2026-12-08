@@ -292,6 +292,7 @@ pub(crate) async fn accept(
         note: given(b.note),
         // 远端由写入线程填。
         remote: None,
+        skip: Vec::new(),
     };
     state.writer.accept(id, opts).await.map(Json)
 }
