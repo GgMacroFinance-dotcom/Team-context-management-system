@@ -10,7 +10,8 @@
 //! 1 万条换 7 次从约 80 MB 涨到约 240 MB）。后来 `tcms` 的分配器换成了 jemalloc（放掉的内存过十来秒还给系统，
 //! `docs/architecture.md` 第 10 节），这个线程照样留着。
 //!
-//! 也在这里攒着 agent 用到了哪些条目（[`Live::record_uses`]），跟着变更走的那个循环每次醒来时写进库（找晋升候选用）。
+//! 也在这里攒着 agent 用到了哪些条目（[`Live::record_uses`]），跟着变更走的那个循环每次醒来时写进库（找晋升候选用）；
+//! 和每个对话手上有哪些条目（[`Live::held`]，只在内存里，提议时抄进提议）。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -21,7 +22,7 @@ use tcms_store::{PgListener, Store};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::Error;
+use crate::{Error, Holdings};
 
 /// 没有通知时多久查一次。
 const POLL: Duration = Duration::from_secs(30);
@@ -37,6 +38,8 @@ pub struct Live {
     builder: mpsc::UnboundedSender<oneshot::Sender<Built>>,
     /// 还没写进库的“用了几次”：（条目 id，岗位）→ 次数。
     uses: std::sync::Mutex<HashMap<(String, String), i32>>,
+    /// 每个对话手上有哪些条目。
+    held: Holdings,
 }
 
 impl Live {
@@ -49,6 +52,7 @@ impl Live {
             rebuilding: Mutex::new(()),
             builder,
             uses: Default::default(),
+            held: Holdings::default(),
         }))
     }
 
@@ -93,6 +97,11 @@ impl Live {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// 每个对话手上有哪些条目（`context_get`、`context_read` 记，`context_propose` 抄进提议）。
+    pub fn held(&self) -> &Holdings {
+        &self.held
     }
 
     /// 手上这一份。

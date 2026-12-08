@@ -4,7 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row, Transaction};
 
@@ -71,6 +71,36 @@ impl fmt::Display for Action {
     }
 }
 
+/// 提议时 agent 手上的一条是从哪来的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeldFrom {
+    /// `context_get` 返回的 `included`（没带 `seen` 时）或 `update.seen_next`（带了时）。
+    #[serde(rename = "context_get")]
+    Get,
+    /// `context_read` 读的（现在这一版或旧版本）。
+    #[serde(rename = "context_read")]
+    Read,
+}
+
+/// 提议时 agent 手上的一条：id、版本号、从哪来的。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldItem {
+    pub id: String,
+    pub revision: i32,
+    pub from: HeldFrom,
+}
+
+/// 提议时 agent 手上有哪些条目（`proposals.seen`）。服务在进程内存里记的，提议时抄进来：
+/// 是系统看到的，不是 agent 说的。服务重启以后没有记录时、人发起的晋升、加这一列以前的提议都没有这一块。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalSeen {
+    /// 调用方在 MCP 请求的 `_meta` 里写的对话 id（`tcms/conversation`）。没写时为空：按令牌记的，
+    /// 同一个令牌同时有几个对话时可能不准。
+    pub conversation: Option<String>,
+    /// 手上的条目，按 id 排。
+    pub items: Vec<HeldItem>,
+}
+
 /// 要存的一条提议（已经检查、脱敏过）。
 #[derive(Debug, Clone)]
 pub struct NewProposal {
@@ -90,6 +120,8 @@ pub struct NewProposal {
     pub redacted: i32,
     /// 整理提议的步骤（JSON 数组），别的动作是 `None`。
     pub ops: Option<serde_json::Value>,
+    /// 提议时 agent 手上的条目（服务记的）。没有记录时为空。
+    pub seen: Option<ProposalSeen>,
 }
 
 /// 表里的一条提议。
@@ -122,6 +154,8 @@ pub struct ProposalRow {
     pub result_commit: Option<String>,
     /// 整理提议的步骤，别的动作是 `None`。
     pub ops: Option<serde_json::Value>,
+    /// 提议时 agent 手上的条目（服务记的）。没有记录时为空。
+    pub seen: Option<ProposalSeen>,
 }
 
 /// 取整条提议的 SELECT，后面接条件。写成宏是为了拼出来的仍是字面量。
@@ -132,7 +166,7 @@ macro_rules! select_proposal {
             "reason, evidence, conflicts, content_hash, redacted, proposer_token, proposer_name, proposer_role, ",
             "status, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), ",
             "to_char(decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), ",
-            "decided_by, decision_note, result_item, result_commit, ops FROM proposals ",
+            "decided_by, decision_note, result_item, result_commit, ops, seen FROM proposals ",
             $tail
         )
     };
@@ -166,6 +200,10 @@ fn row(r: &PgRow) -> ProposalRow {
         result_item: r.get(23),
         result_commit: r.get(24),
         ops: r.get(25),
+        // 写进去的都是 ProposalSeen；读不懂的当没有记录，不让整条提议读不出来。
+        seen: r
+            .get::<Option<serde_json::Value>, _>(26)
+            .and_then(|v| serde_json::from_value(v).ok()),
     }
 }
 
@@ -211,8 +249,8 @@ impl Store {
         let inserted = sqlx::query(
             "INSERT INTO proposals (id, action, item_id, base_revision, scope, kind, title, body, tags,
                 review_by, reason, evidence, conflicts, content_hash, redacted,
-                proposer_token, proposer_name, proposer_role, ops)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                proposer_token, proposer_name, proposer_role, ops, seen)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
              ON CONFLICT (content_hash) WHERE status = 'open' DO NOTHING",
         )
         .bind(&id)
@@ -234,6 +272,11 @@ impl Store {
         .bind(&who.name)
         .bind(&who.role)
         .bind(&p.ops)
+        .bind(
+            p.seen
+                .as_ref()
+                .map(|s| serde_json::to_value(s).expect("序列化内存里的结构不会失败")),
+        )
         .execute(&mut *tx)
         .await?
         .rows_affected()

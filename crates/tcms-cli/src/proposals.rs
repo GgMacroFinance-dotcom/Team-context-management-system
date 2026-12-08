@@ -9,8 +9,11 @@ use clap::ValueEnum;
 use serde_json::json;
 use tcms_core::Scope;
 use tcms_git::{ContextRepo, Remote};
-use tcms_store::{Identity, ItemRow, ProposalRow, Store};
-use tcms_write::{AcceptOptions, Conflict, DiffLine, StepRef, StepResult, TidyStep, proposal_diff};
+use tcms_store::{HeldFrom, Identity, ItemRow, ProposalRow, Store};
+use tcms_write::{
+    AcceptOptions, Conflict, DiffLine, HeldView, StepRef, StepResult, TidyStep, held_ids,
+    held_view, proposal_diff,
+};
 
 use crate::{actor, author};
 
@@ -109,7 +112,7 @@ pub async fn list(store: &Store, status: Status, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// 看一条提议：内容、理由、证据、相近的条目，和批准以后差在哪里。
+/// 看一条提议：内容、理由、证据、相近的条目、提议时 agent 手上的，和批准以后差在哪里。
 pub async fn show(store: &Store, id: &str, json: bool) -> Result<()> {
     let Some(p) = store.get_proposal(id).await? else {
         bail!("没有这条提议：{id}");
@@ -121,6 +124,11 @@ pub async fn show(store: &Store, id: &str, json: bool) -> Result<()> {
         Some(item) => store.get_item(item).await?,
         None => None,
     };
+    let mut rows = Vec::new();
+    for item in held_ids(&p) {
+        rows.extend(store.get_item(&item).await?);
+    }
+    let held = held_view(&p, &rows);
     let diff = proposal_diff(&p, current.as_ref());
     let stale = match (&current, p.base_revision) {
         (Some(c), Some(base)) => c.revision != base,
@@ -134,6 +142,7 @@ pub async fn show(store: &Store, id: &str, json: bool) -> Result<()> {
                 "current": current,
                 "stale": stale,
                 "diff": diff,
+                "held": held,
             }))?
         );
         return Ok(());
@@ -190,6 +199,9 @@ pub async fn show(store: &Store, id: &str, json: bool) -> Result<()> {
             );
         }
     }
+    if let Some(h) = &held {
+        print_held(h);
+    }
     match p.status.as_str() {
         "open" => {}
         _ => println!(
@@ -223,6 +235,59 @@ pub async fn show(store: &Store, id: &str, json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// “提议时 agent 手上的”：服务记的，不是 agent 说的。
+fn print_held(h: &HeldView) {
+    if !h.recorded {
+        println!(
+            "提议时 agent 手上的：没有记录（服务重启过，或者提议之前没取过上下文包、没读过条目）"
+        );
+        return;
+    }
+    match &h.conversation {
+        Some(c) => println!(
+            "提议时 agent 手上的（服务记的，对话 {c}，一共 {} 条）：",
+            h.total
+        ),
+        None => println!(
+            "提议时 agent 手上的（服务记的，一共 {} 条；没带对话 id，按令牌记的，同一个令牌同时有几个对话时可能不准）：",
+            h.total
+        ),
+    }
+    for l in &h.items {
+        let role = if l.role == "target" {
+            "目标"
+        } else {
+            "相近"
+        };
+        let have = match (l.held, l.from) {
+            (Some(r), Some(HeldFrom::Read)) => format!("手上第 {r} 版（context_read 读的）"),
+            (Some(r), _) => format!("手上第 {r} 版"),
+            (None, _) => "手上没有 ←".to_owned(),
+        };
+        let then = l
+            .at_proposal
+            .map(|r| format!("，提议时第 {r} 版"))
+            .unwrap_or_default();
+        let now = match (l.current, l.status.as_deref()) {
+            (Some(r), Some("active") | None) => format!("，现在第 {r} 版"),
+            (Some(r), Some(s)) => format!("，现在第 {r} 版（{s}）"),
+            (None, _) => "，现在不在索引里".to_owned(),
+        };
+        let old = matches!((l.held, l.current), (Some(a), Some(b)) if a != b)
+            || matches!((l.held, l.at_proposal), (Some(a), Some(b)) if a != b);
+        println!(
+            "  {role} {} {}：{have}{then}{now}{}",
+            l.id,
+            l.title,
+            if old {
+                " ← 手上的不是最新的"
+            } else {
+                ""
+            }
+        );
+    }
 }
 
 pub struct AcceptArgs {

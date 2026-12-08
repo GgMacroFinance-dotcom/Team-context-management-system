@@ -111,6 +111,8 @@ pub async fn promote(
         content_hash,
         redacted: i32::try_from(redacted).unwrap_or(i32::MAX),
         ops: None,
+        // 人发起的，没有 agent 手上的条目。
+        seen: None,
     };
     save(store, by, &new).await
 }
