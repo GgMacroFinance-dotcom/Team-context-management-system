@@ -85,6 +85,7 @@ async fn pack_from_postgres_is_reproducible() {
         task: "写这周的周报",
         budget_tokens: 2000,
         today: "2026-11-23",
+        seen: None,
     };
     let corpus = Corpus::load(&first).await.unwrap();
     assert_eq!(corpus.len(), 5);

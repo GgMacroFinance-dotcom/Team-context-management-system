@@ -9,7 +9,7 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotation
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tcms_core::{Kind, Scope, utc_today, valid_name};
-use tcms_pack::{Request, Section, compile};
+use tcms_pack::{MAX_SEEN, Request, Section, Seen, check_seen, compile};
 use tcms_search::{SearchOptions, Visibility};
 use tcms_store::{Identity, ItemRead};
 use tcms_write::{ProposeArgs, ProposeError, reach};
@@ -72,6 +72,19 @@ pub fn list() -> Vec<Tool> {
                     "budget_tokens": {
                         "type": "integer", "minimum": MIN_BUDGET, "maximum": MAX_BUDGET,
                         "description": "整个包的 token 预算（按字符数估），默认 8000"
+                    },
+                    "seen": {
+                        "type": "array", "maxItems": MAX_SEEN,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "revision": {"type": "integer", "minimum": 1}
+                            },
+                            "required": ["id", "revision"]
+                        },
+                        "description": "给记着对话的程序用，可以不写：手上已有的条目（上一次的 included 或 update.seen_next）。\
+                                        写了就多返回 update：哪些改了、被取代了、没了，text 追加成一条新消息，下次传 seen_next"
                     }
                 },
                 "required": ["role", "task"]
@@ -224,6 +237,8 @@ struct GetArgs {
     project: Option<String>,
     task: String,
     budget_tokens: Option<usize>,
+    /// 调用方手上的条目。服务不记会话，由调用方拿着。
+    seen: Option<Vec<Seen>>,
 }
 
 fn get(live: &Live, who: &Identity, a: GetArgs) -> Outcome {
@@ -252,6 +267,9 @@ fn get(live: &Live, who: &Identity, a: GetArgs) -> Outcome {
     {
         return Err(format!("项目名不对：{p}"));
     }
+    if let Some(seen) = &a.seen {
+        check_seen(seen)?;
+    }
     // 令牌不允许的项目，当作这个项目下没有条目，和不存在的项目一样。
     let project = a.project.as_deref().filter(|p| who.may_use_project(p));
     let visibility =
@@ -265,16 +283,19 @@ fn get(live: &Live, who: &Identity, a: GetArgs) -> Outcome {
             task: &a.task,
             budget_tokens: budget,
             today: &today,
+            seen: a.seen.as_deref(),
         },
     )
     .map_err(internal)?;
-    // 按任务挑中、放了全文的算用到了（固定前缀里的每次都在，不算），找晋升候选用。
+    // 按任务挑中、放了全文的算用到了（固定前缀里的每次都在，不算），更新说明里给了全文的也算，找晋升候选用。
+    let full = pack.update.iter().flat_map(|u| &u.full);
     live.record_uses(
         &who.role,
         pack.included
             .iter()
             .filter(|i| i.section == Section::Task)
-            .map(|i| i.id.as_str()),
+            .map(|i| i.id.as_str())
+            .chain(full.map(String::as_str)),
     );
     if let Some(p) = &a.project {
         let scope = Scope::Project(p.clone());
