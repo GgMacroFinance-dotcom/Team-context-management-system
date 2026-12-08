@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::model::{CallToolRequestParams, CallToolResult, RequestMetaObject};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tcms_core::ItemId;
 use tcms_git::{Author, ContextRepo, FileEdit};
 use tcms_mcp::{ContextServer, HttpOptions, Live, router};
-use tcms_store::{NewToken, Store};
+use tcms_store::{HeldFrom, HeldItem, NewToken, Store};
 
 const RULE: &str = "ctx_01JDX4M6Q8AAAAAAAAAAAAAAAA";
 const WEEKLY: &str = "ctx_01JDX4M6Q8BBBBBBBBBBBBBBBB";
@@ -131,6 +131,22 @@ async fn call(client: &RunningService<RoleClient, ()>, name: &str, a: Value) -> 
         .call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(args(a)))
         .await
         .expect("调用工具")
+}
+
+/// 带上对话 id（请求的 `_meta` 里的 `tcms/conversation`）调一个工具。
+async fn call_in(
+    client: &RunningService<RoleClient, ()>,
+    conversation: Option<&str>,
+    name: &str,
+    a: Value,
+) -> CallToolResult {
+    let mut params = CallToolRequestParams::new(name.to_owned()).with_arguments(args(a));
+    if let Some(c) = conversation {
+        let mut meta = RequestMetaObject::new();
+        meta.insert(tcms_mcp::META_CONVERSATION.to_owned(), json!(c));
+        params.meta = Some(meta);
+    }
+    client.call_tool(params).await.expect("调用工具")
 }
 
 fn ok(r: &CallToolResult) -> &Value {
@@ -624,6 +640,282 @@ async fn update_for_seen_items() {
     f.store.drop_schema().await.unwrap();
 }
 
+/// 提议时记下 agent 手上有什么：按对话分开（`_meta` 里的对话 id），没带的按令牌记；
+/// 取包以后条目被人改了再提议，记下的是旧版本；HTTP 每个请求是新的处理者，也接得上。
+#[tokio::test]
+async fn proposals_record_what_the_agent_held() {
+    let Some(f) = fixture().await else { return };
+    let client = connect_stream(&f.live, &f.macro_token).await;
+    let held = |id: &str, revision: i32, from: HeldFrom| HeldItem {
+        id: id.to_owned(),
+        revision,
+        from,
+    };
+    let seen_of = |proposal_id: &str| {
+        let store = f.store.clone();
+        let id = proposal_id.to_owned();
+        async move { store.get_proposal(&id).await.unwrap().unwrap().seen }
+    };
+
+    // 对话 c1 取了包：MACRO 第 1 版在里面。
+    let r = call_in(
+        &client,
+        Some("c1"),
+        "context_get",
+        json!({"role": "macro", "task": "宏观数据从哪里取，CPI 怎么注明"}),
+    )
+    .await;
+    let included = ids(ok(&r), "included");
+    assert!(included.contains(&MACRO.to_owned()), "{included:?}");
+    // 对话 c2 只读了 WEEKLY。
+    let r = call_in(&client, Some("c2"), "context_read", json!({"id": WEEKLY})).await;
+    ok(&r);
+
+    // 之后有人把 MACRO 改成了第 2 版。
+    f.repo
+        .commit(
+            &[put(
+                "role-macro/数据源.md",
+                &format!(
+                    "## 宏观数据从哪里取\n<!-- ctx id={MACRO} kind=fact -->\nCPI 改用 FRED 的数。\n"
+                ),
+            )],
+            "改一条",
+            &Author::default(),
+        )
+        .unwrap();
+    tcms_index::reindex(&f.repo, &f.store, false).await.unwrap();
+    assert!(f.live.refresh().await.unwrap().is_some());
+
+    // c1 提议改 MACRO：记下的是它手上的第 1 版。
+    let r = call_in(
+        &client,
+        Some("c1"),
+        "context_propose",
+        json!({"action": "update", "item_id": MACRO, "draft": {"body": "CPI 用国家统计局的数，注明口径。"}, "reason": "补口径"}),
+    )
+    .await;
+    let p1 = ok(&r)["proposal_id"].as_str().unwrap().to_owned();
+    assert!(
+        ok(&r).get("seen").is_none(),
+        "回给 agent 的结果里没有这一块"
+    );
+    let s1 = seen_of(&p1).await.expect("c1 有记录");
+    assert_eq!(s1.conversation.as_deref(), Some("c1"));
+    assert!(s1.items.contains(&held(MACRO, 1, HeldFrom::Get)), "{s1:?}");
+    assert!(
+        !s1.items
+            .iter()
+            .any(|h| h.id == WEEKLY && h.from == HeldFrom::Read)
+    );
+    // 审核时看：目标手上第 1 版、提议时第 2 版、现在第 2 版。
+    let row = f.store.get_proposal(&p1).await.unwrap().unwrap();
+    let now: Vec<_> = vec![f.store.get_item(MACRO).await.unwrap().unwrap()];
+    let view = tcms_write::held_view(&row, &now).unwrap();
+    assert!(view.recorded && !view.by_token);
+    let target = &view.items[0];
+    assert_eq!(
+        (target.role, target.held, target.at_proposal, target.current),
+        ("target", Some(1), Some(2), Some(2))
+    );
+
+    // c2 只有读过的 WEEKLY，和 c1 分开记。
+    let r = call_in(
+        &client,
+        Some("c2"),
+        "context_propose",
+        json!({"action": "create", "draft": {"title": "周报的表格要有单位", "body": "表格每列写单位。"}, "reason": "周报漏了单位"}),
+    )
+    .await;
+    let s2 = seen_of(ok(&r)["proposal_id"].as_str().unwrap())
+        .await
+        .expect("c2 有记录");
+    assert_eq!(s2.conversation.as_deref(), Some("c2"));
+    assert_eq!(s2.items, [held(WEEKLY, 1, HeldFrom::Read)]);
+
+    // 没带对话 id：按令牌记，提议上标出来。这个令牌没带对话 id 时什么都没做过，没有记录。
+    let r = call(
+        &client,
+        "context_propose",
+        json!({"action": "create", "draft": {"title": "PMI 用制造业的", "body": "PMI 默认指制造业。"}, "reason": "口径"}),
+    )
+    .await;
+    assert!(
+        seen_of(ok(&r)["proposal_id"].as_str().unwrap())
+            .await
+            .is_none()
+    );
+    // 读了 MACRO 的旧版本再提：记下的是读到的第 1 版。
+    let r = call(&client, "context_read", json!({"id": MACRO, "revision": 1})).await;
+    assert_eq!(ok(&r)["revision"], 1);
+    let r = call(
+        &client,
+        "context_propose",
+        json!({"action": "update", "item_id": MACRO, "draft": {"body": "CPI 用 FRED 的数，注明口径。"}, "reason": "补口径"}),
+    )
+    .await;
+    let p3 = ok(&r)["proposal_id"].as_str().unwrap().to_owned();
+    let s3 = seen_of(&p3).await.expect("按令牌记了");
+    assert_eq!(s3.conversation, None);
+    assert_eq!(s3.items, [held(MACRO, 1, HeldFrom::Read)]);
+    let row = f.store.get_proposal(&p3).await.unwrap().unwrap();
+    let view = tcms_write::held_view(&row, &now).unwrap();
+    assert!(view.recorded && view.by_token);
+    client.cancel().await.unwrap();
+
+    // HTTP：每个请求一个新的处理者，记在服务的那一份里，同一个对话接得上。
+    let app = router(f.live.clone(), HttpOptions::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://{addr}/mcp"))
+            .auth_header(f.macro_token.clone()),
+    );
+    let client = ().serve(transport).await.expect("HTTP 上握手");
+    let r = call_in(
+        &client,
+        Some("h1"),
+        "context_get",
+        json!({"role": "macro", "task": "周报用表格"}),
+    )
+    .await;
+    let included = ids(ok(&r), "included");
+    let r = call_in(
+        &client,
+        Some("h1"),
+        "context_propose",
+        json!({"action": "create", "draft": {"title": "周报的图要有标题", "body": "每张图写标题。"}, "reason": "周报的图没有标题"}),
+    )
+    .await;
+    let s4 = seen_of(ok(&r)["proposal_id"].as_str().unwrap())
+        .await
+        .expect("HTTP 上也记了");
+    assert_eq!(s4.conversation.as_deref(), Some("h1"));
+    let mut got: Vec<String> = s4.items.iter().map(|h| h.id.clone()).collect();
+    let mut want = included.clone();
+    got.sort();
+    want.sort();
+    assert_eq!(got, want);
+    client.cancel().await.unwrap();
+    f.store.drop_schema().await.unwrap();
+}
+
+/// agent 提议 → 批准以前不生效 → 人批准、写进 git → 服务换上新索引以后 agent 看得到。
+#[tokio::test]
+async fn propose_then_accept() {
+    let Some(f) = fixture().await else { return };
+    let client = connect_stream(&f.live, &f.macro_token).await;
+    let propose = json!({
+        "action": "create",
+        "draft": {"title": "PMI 用制造业的", "body": "PMI 默认指制造业 PMI，非制造业的写明。", "kind": "fact", "tags": ["口径"]},
+        "reason": "两次周报把非制造业 PMI 当成了 PMI",
+        "evidence": [MACRO]
+    });
+    let r = call(&client, "context_propose", propose.clone()).await;
+    let p = ok(&r).clone();
+    assert_eq!(p["status"], "open");
+    assert_eq!(p["duplicate"], false);
+    assert_eq!(p["scope"], "role:macro");
+    let id = p["proposal_id"].as_str().unwrap().to_owned();
+    let item = p["result_item_id"].as_str().unwrap().to_owned();
+    // 同样的再提一次：返回原来那条。
+    let r = call(&client, "context_propose", propose).await;
+    assert_eq!(ok(&r)["proposal_id"], id.as_str());
+    assert_eq!(ok(&r)["duplicate"], true);
+
+    // 挡下的：规则、看不到的条目、不认识的参数。
+    let r = call(
+        &client,
+        "context_propose",
+        json!({"action": "update", "item_id": RULE, "draft": {"body": "x"}, "reason": "x"}),
+    )
+    .await;
+    assert!(err_text(&r).contains("规则只能人来改"));
+    let r = call(
+        &client,
+        "context_propose",
+        json!({"action": "archive", "item_id": DATA, "reason": "x"}),
+    )
+    .await;
+    assert_eq!(err_text(&r), format!("没有这一条：{DATA}"));
+    let r = call(
+        &client,
+        "context_propose",
+        json!({"action": "create", "reason": "x", "force": true}),
+    )
+    .await;
+    assert!(err_text(&r).starts_with("参数不对"));
+
+    // 批准以前不在包里、搜不到。
+    let r = call(&client, "context_search", json!({"query": "非制造业"})).await;
+    assert!(ids(ok(&r), "hits").is_empty());
+
+    // 人批准。
+    let accepted = tcms_write::accept(
+        &f.repo,
+        &f.store,
+        &id,
+        &tcms_write::AcceptOptions {
+            actor: "审核人".to_owned(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.item, item);
+    assert!(f.live.refresh().await.unwrap().is_some());
+    let r = call(&client, "context_search", json!({"query": "非制造业"})).await;
+    assert_eq!(ids(ok(&r), "hits"), std::slice::from_ref(&item));
+    let r = call(&client, "context_read", json!({"id": item})).await;
+    assert_eq!(ok(&r)["commit"], accepted.commit.as_str());
+    client.cancel().await.unwrap();
+    f.store.drop_schema().await.unwrap();
+}
+
+#[tokio::test]
+async fn token_lifecycle() {
+    let Some(store) = store().await else { return };
+    let new = NewToken {
+        name: "I.P. 宏观".to_owned(),
+        role: "macro".to_owned(),
+        team: None,
+        projects: vec![tcms_store::ALL_PROJECTS.to_owned()],
+        expires_in_days: Some(30),
+    };
+    let (id, secret) = store.create_token(&new, "test").await.unwrap();
+    assert!(id.starts_with("tok_") && secret.starts_with(tcms_store::TOKEN_PREFIX));
+    let who = store
+        .identify(&secret)
+        .await
+        .unwrap()
+        .expect("新发的令牌认得");
+    assert_eq!((who.role.as_str(), who.team.as_deref()), ("macro", None));
+    assert!(who.all_projects() && who.may_use_project("任何"));
+    // 换了大小写就不认。
+    assert!(
+        store
+            .identify(&secret.to_uppercase())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let rows = store.list_tokens().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!(r.id, id);
+    assert!(r.expires_at.is_some() && r.revoked_at.is_none() && !r.expired);
+    // 列表里没有明文和哈希。
+    let json = serde_json::to_string(&rows).unwrap();
+    assert!(!json.contains(&secret) && !json.contains(&tcms_store::hash_token(&secret)));
+
+    assert!(store.revoke_token(&id, "test").await.unwrap());
+    assert!(store.identify(&secret).await.unwrap().is_none());
+    assert!(store.list_tokens().await.unwrap()[0].revoked_at.is_some());
+    store.drop_schema().await.unwrap();
+}
+
 /// 长条目分段读（`docs/ade-context.md` 4.4，C2）：一段一段接着读，拼起来和全文一样；按字切，多字节的字不切坏；
 /// 不写 max_chars、offset 时和以前一样，只多 total_chars、next_offset；offset 超过长度时是空的一段；
 /// 读旧版本也能分段；用到了只在从头读的那次记。
@@ -835,119 +1127,4 @@ async fn read_in_segments() {
     );
     client.cancel().await.unwrap();
     f.store.drop_schema().await.unwrap();
-}
-
-/// agent 提议 → 批准以前不生效 → 人批准、写进 git → 服务换上新索引以后 agent 看得到。
-#[tokio::test]
-async fn propose_then_accept() {
-    let Some(f) = fixture().await else { return };
-    let client = connect_stream(&f.live, &f.macro_token).await;
-    let propose = json!({
-        "action": "create",
-        "draft": {"title": "PMI 用制造业的", "body": "PMI 默认指制造业 PMI，非制造业的写明。", "kind": "fact", "tags": ["口径"]},
-        "reason": "两次周报把非制造业 PMI 当成了 PMI",
-        "evidence": [MACRO]
-    });
-    let r = call(&client, "context_propose", propose.clone()).await;
-    let p = ok(&r).clone();
-    assert_eq!(p["status"], "open");
-    assert_eq!(p["duplicate"], false);
-    assert_eq!(p["scope"], "role:macro");
-    let id = p["proposal_id"].as_str().unwrap().to_owned();
-    let item = p["result_item_id"].as_str().unwrap().to_owned();
-    // 同样的再提一次：返回原来那条。
-    let r = call(&client, "context_propose", propose).await;
-    assert_eq!(ok(&r)["proposal_id"], id.as_str());
-    assert_eq!(ok(&r)["duplicate"], true);
-
-    // 挡下的：规则、看不到的条目、不认识的参数。
-    let r = call(
-        &client,
-        "context_propose",
-        json!({"action": "update", "item_id": RULE, "draft": {"body": "x"}, "reason": "x"}),
-    )
-    .await;
-    assert!(err_text(&r).contains("规则只能人来改"));
-    let r = call(
-        &client,
-        "context_propose",
-        json!({"action": "archive", "item_id": DATA, "reason": "x"}),
-    )
-    .await;
-    assert_eq!(err_text(&r), format!("没有这一条：{DATA}"));
-    let r = call(
-        &client,
-        "context_propose",
-        json!({"action": "create", "reason": "x", "force": true}),
-    )
-    .await;
-    assert!(err_text(&r).starts_with("参数不对"));
-
-    // 批准以前不在包里、搜不到。
-    let r = call(&client, "context_search", json!({"query": "非制造业"})).await;
-    assert!(ids(ok(&r), "hits").is_empty());
-
-    // 人批准。
-    let accepted = tcms_write::accept(
-        &f.repo,
-        &f.store,
-        &id,
-        &tcms_write::AcceptOptions {
-            actor: "审核人".to_owned(),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(accepted.item, item);
-    assert!(f.live.refresh().await.unwrap().is_some());
-    let r = call(&client, "context_search", json!({"query": "非制造业"})).await;
-    assert_eq!(ids(ok(&r), "hits"), std::slice::from_ref(&item));
-    let r = call(&client, "context_read", json!({"id": item})).await;
-    assert_eq!(ok(&r)["commit"], accepted.commit.as_str());
-    client.cancel().await.unwrap();
-    f.store.drop_schema().await.unwrap();
-}
-
-#[tokio::test]
-async fn token_lifecycle() {
-    let Some(store) = store().await else { return };
-    let new = NewToken {
-        name: "I.P. 宏观".to_owned(),
-        role: "macro".to_owned(),
-        team: None,
-        projects: vec![tcms_store::ALL_PROJECTS.to_owned()],
-        expires_in_days: Some(30),
-    };
-    let (id, secret) = store.create_token(&new, "test").await.unwrap();
-    assert!(id.starts_with("tok_") && secret.starts_with(tcms_store::TOKEN_PREFIX));
-    let who = store
-        .identify(&secret)
-        .await
-        .unwrap()
-        .expect("新发的令牌认得");
-    assert_eq!((who.role.as_str(), who.team.as_deref()), ("macro", None));
-    assert!(who.all_projects() && who.may_use_project("任何"));
-    // 换了大小写就不认。
-    assert!(
-        store
-            .identify(&secret.to_uppercase())
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    let rows = store.list_tokens().await.unwrap();
-    assert_eq!(rows.len(), 1);
-    let r = &rows[0];
-    assert_eq!(r.id, id);
-    assert!(r.expires_at.is_some() && r.revoked_at.is_none() && !r.expired);
-    // 列表里没有明文和哈希。
-    let json = serde_json::to_string(&rows).unwrap();
-    assert!(!json.contains(&secret) && !json.contains(&tcms_store::hash_token(&secret)));
-
-    assert!(store.revoke_token(&id, "test").await.unwrap());
-    assert!(store.identify(&secret).await.unwrap().is_none());
-    assert!(store.list_tokens().await.unwrap()[0].revoked_at.is_some());
-    store.drop_schema().await.unwrap();
 }

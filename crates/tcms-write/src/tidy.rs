@@ -345,6 +345,8 @@ pub async fn propose_tidy(
         content_hash,
         redacted: i32::try_from(redacted).unwrap_or(i32::MAX),
         ops: Some(serde_json::to_value(&ops).expect("步骤总能序列化")),
+        // 人发起的，没有 agent 手上的条目（C6）。
+        seen: None,
     };
     let (row, duplicate) = save_row(store, by, &new).await?;
     let steps = tidy_ops(&row).map_err(ProposeError::Invalid)?;

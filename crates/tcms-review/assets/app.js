@@ -332,8 +332,41 @@
       }
     }
 
+    // 提议时 agent 手上的（服务记的，不是 agent 说的）。人发起的提议没有这一块（held 是 null）。
+    if (d.held) parts.push(h("h2", {}, "提议时 agent 手上的"), heldBlock(d.held));
+
     if (open) parts.push(h("h2", {}, "处理"), decide(d, gone, status), status);
     render(...parts);
+  }
+
+  const HELD_FROM = { context_get: "上下文包里的", context_read: "context_read 读的" };
+
+  // 目标条目和相近的条目：提议时 agent 手上是哪一版、提议时是哪一版、现在是哪一版。手上没有的、手上的不是最新的标出来。
+  function heldBlock(held) {
+    if (!held.recorded) {
+      return h("div", { class: "panel", id: "held" }, h("p", { class: "muted" },
+        "没有记录：服务重启过，或者 agent 提议之前没取过上下文包、没读过条目（加这一块以前的提议也没有）。"));
+    }
+    const rows = held.items.map((l) => {
+      const have = l.held == null ? "手上没有"
+        : `手上是第 ${l.held} 版（${HELD_FROM[l.from] || l.from}）`;
+      const then = l.at_proposal == null ? null : `提议时第 ${l.at_proposal} 版`;
+      const now = l.current == null ? "现在不在索引里"
+        : `现在第 ${l.current} 版${l.status && l.status !== "active" ? `（${ITEM_STATUS[l.status] || l.status}）` : ""}`;
+      const old = l.held != null && ((l.at_proposal != null && l.held !== l.at_proposal) || (l.current != null && l.held !== l.current));
+      return h("li", {},
+        badge(l.role === "target" ? "目标" : "相近"), " ",
+        h("a", { href: `#/items/${enc(l.id)}` }, l.title || l.id), " ",
+        h("code", {}, l.id), " ",
+        h("span", {}, [have, then, now].filter(Boolean).join("，")), " ",
+        l.held == null ? badge("手上没有", "open") : null,
+        old ? badge("手上的不是最新的", "open") : null);
+    });
+    return h("div", { class: "panel", id: "held" },
+      h("p", { class: "muted" },
+        `服务记的，不是 agent 说的：提议时这个${held.conversation ? `对话（${held.conversation}）` : "令牌"}手上一共 ${held.total} 条。`),
+      held.by_token ? h("div", { class: "note warn" }, "没带对话 id，是按令牌记的：同一个令牌同时有几个对话时可能不准。") : null,
+      rows.length ? h("ul", { class: "held" }, rows) : h("p", { class: "muted" }, "这条提议没有目标条目，也没有相近的条目。"));
   }
 
   // 接受、改了再接受、拒绝。

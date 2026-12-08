@@ -3,6 +3,7 @@
 //! - stdio：给同机的 agent。令牌从启动时的环境变量来，每次调用都重新核对（吊销了马上失效）。
 //! - HTTP：`/mcp`，每个请求带 `Authorization: Bearer <令牌>`；没带或无效时直接回 401，进不了 MCP。
 //!   服务无状态，不发会话 id。默认只接受本机的 `Host`（防 DNS 重绑定），对外提供时在 `allowed_hosts` 里加上域名。
+//! - 请求的 `_meta` 里可以带对话 id（`tcms/conversation`），服务按对话记手上有哪些条目（[`crate::Holdings`]）。
 
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, ServerHandler, ServiceExt};
 use tcms_store::Identity;
 
-use crate::{Error, Live, tools};
+use crate::{Error, Live, META_CONVERSATION, conversation_id, tools};
 
 #[derive(Clone)]
 enum Auth {
@@ -93,8 +94,23 @@ impl ServerHandler for ContextServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let who = self.identity(&context).await?;
+        // rmcp 把请求参数里的 `_meta` 挪到了 context.meta；保险起见参数里还留着的也看。
+        let conversation = conversation_id(
+            context
+                .meta
+                .get(META_CONVERSATION)
+                .or_else(|| request.meta.as_ref().and_then(|m| m.get(META_CONVERSATION))),
+        );
         let args = request.arguments.unwrap_or_default();
-        match tools::call(&self.live, &who, &request.name, args).await {
+        match tools::call(
+            &self.live,
+            &who,
+            conversation.as_deref(),
+            &request.name,
+            args,
+        )
+        .await
+        {
             Some(out) => Ok(tools::to_result(out).into()),
             None => Err(ErrorData::invalid_params(
                 format!("没有这个工具：{}", request.name),

@@ -133,6 +133,10 @@ code, .mono { font-family: var(--mono); font-size: 13px; overflow-wrap: anywhere
 @media (max-width: 720px) { .compare { grid-template-columns: 1fr; } }
 details.conflict { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: 8px 0; background: var(--panel); }
 details.conflict summary { cursor: pointer; }
+/* 提议时 agent 手上的：一条一行。 */
+ul.held { list-style: none; margin: 0; padding: 0; }
+ul.held li { padding: 4px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+ul.held li:first-child { border-top: none; }
 
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 button.primary, button.secondary, button.danger {

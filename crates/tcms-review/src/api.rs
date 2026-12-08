@@ -228,8 +228,11 @@ pub(crate) async fn proposal(State(state): State<AppState>, Path(id): Path<Strin
     // 相近的条目：带上它现在的样子，好对照着看。
     let found: Vec<Conflict> = serde_json::from_value(p.conflicts.clone()).unwrap_or_default();
     let mut conflicts = Vec::with_capacity(found.len());
+    // 目标和相近的条目现在的样子，给“提议时 agent 手上的”用。
+    let mut rows: Vec<ItemRow> = current.iter().cloned().collect();
     for c in &found {
         let now = store.get_item(&c.id).await.map_err(store_error)?;
+        rows.extend(now.iter().cloned());
         conflicts.push(json!({
             "id": c.id,
             "revision": c.revision,
@@ -258,6 +261,8 @@ pub(crate) async fn proposal(State(state): State<AppState>, Path(id): Path<Strin
         }
         _ => None,
     };
+    // 提议时 agent 手上的（服务记的）：人发起的提议没有这一块（null）。
+    let held = tcms_write::held_view(&p, &rows);
     Ok(Json(json!({
         "proposal": p,
         "promotion": promotion,
@@ -266,6 +271,7 @@ pub(crate) async fn proposal(State(state): State<AppState>, Path(id): Path<Strin
         "diff": diff,
         "conflicts": conflicts,
         "default_file": default_file,
+        "held": held,
     })))
 }
 
