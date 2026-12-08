@@ -10,6 +10,7 @@
 //!   以及换过以后不发请求、空闲下来的物理内存（放掉的内存还给系统以后）；
 //! - `context_propose` 经过 stdio 的一次往返（检查、找相近的条目、写进 PostgreSQL；量完马上拒掉，免得撞上每个令牌 20 条的上限）；
 //! - 批准一条（排队、把索引带到 HEAD、改文件、提交、增量索引）；
+//! - 批准一条整理提议（10 步：5 组合并、5 条归档，改好几个文件，一个提交），门槛和批准一条一样；
 //! - 整页保存一次（编辑器用，和批准一样排队、提交、增量索引；倒过来排、改一条正文）。不设门槛，和批准一条比。
 //! - 传一个附件（编辑器里的图片，100 KB，排队、提交、索引跟上）和取一个附件（审核页 `GET /api/assets/…` 做的事：
 //!   打开仓库、找 HEAD、顺着路径读出来）。不设门槛。
@@ -24,10 +25,12 @@ use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, JsonObject};
 use rmcp::service::{RoleClient, RunningService};
 use serde_json::{Value, json};
-use tcms_core::ItemId;
+use tcms_core::{ItemId, Kind, Scope};
 use tcms_git::{Author, ContextRepo, FileEdit};
-use tcms_store::{ALL_PROJECTS, NewToken, Store};
-use tcms_write::{AcceptOptions, Committer, ItemEdit, PageItem, PageSave};
+use tcms_store::{ALL_PROJECTS, Identity, NewToken, Store};
+use tcms_write::{
+    AcceptOptions, Committer, ItemEdit, PageItem, PageSave, StepRef, TidyArgs, TidyStep,
+};
 use tokio::io::AsyncReadExt;
 
 /// 多人同时改的基准里一个房间几个人。
@@ -67,6 +70,10 @@ const PROPOSE_P95_LIMIT: Duration = Duration::from_millis(15);
 const ACCEPT_P95_LIMIT: Duration = Duration::from_millis(250);
 /// 量几次批准。要比每个令牌没处理的提议上限（20）少。
 const ACCEPTS: usize = 10;
+/// 批准一条整理提议的 p95 门槛（1 万条、10 步），和批准一条一样。
+const TIDY_P95_LIMIT: Duration = Duration::from_millis(250);
+/// 量的整理提议几步。
+const TIDY_STEPS: usize = 10;
 
 pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> Result<ExitCode> {
     ensure!(items > 0 && requests > 0, "条数和次数都要大于 0");
@@ -81,7 +88,7 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     let m = result?;
 
     println!(
-        "服务的基准：{items} 条、{files} 个文件，tcms serve --stdio 子进程，context_get（预算 {budget} token）、context_search、context_read、context_changes、令牌核对、context_propose 各 {requests} 次，批准、整页保存、传附件各 {ACCEPTS} 次，取附件 {requests} 次"
+        "服务的基准：{items} 条、{files} 个文件，tcms serve --stdio 子进程，context_get（预算 {budget} token）、context_search、context_read、context_changes、令牌核对、context_propose 各 {requests} 次，批准、批准整理提议（{TIDY_STEPS} 步）、整页保存、传附件各 {ACCEPTS} 次，取附件 {requests} 次"
     );
     println!(
         "  启动（取条目、建索引、握手）        {:>8.1} 毫秒",
@@ -102,6 +109,10 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     row("核对令牌          ", &m.identify, IDENTIFY_P95_LIMIT);
     row("context_propose 往返", &m.propose, PROPOSE_P95_LIMIT);
     row("批准一条          ", &m.accept, ACCEPT_P95_LIMIT);
+    match &m.tidy {
+        Some(t) => row("批准整理提议（10 步）", t, TIDY_P95_LIMIT),
+        None => println!("  批准整理提议      全公司的记忆不到 15 条，没量"),
+    }
     println!(
         "  整页保存一次      中位数 {:>6.2} 毫秒   p95 {:>6.2} 毫秒   不设门槛",
         ms(m.save_file.p50),
@@ -154,6 +165,10 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
         (m.identify.p95 > IDENTIFY_P95_LIMIT, "核对令牌"),
         (m.propose.p95 > PROPOSE_P95_LIMIT, "context_propose 往返"),
         (m.accept.p95 > ACCEPT_P95_LIMIT, "批准一条"),
+        (
+            m.tidy.as_ref().is_some_and(|t| t.p95 > TIDY_P95_LIMIT),
+            "批准整理提议",
+        ),
         (m.swap > SWAP_LIMIT, "换上新索引"),
         (
             m.rss_swapped_all.is_some_and(|kb| kb > RSS_LIMIT_MB * 1024),
@@ -176,6 +191,66 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     })
 }
 
+/// 量批准整理提议：全公司的记忆里每次挑新的 15 条，5 组两两合并（各并掉 1 条）、5 条归档，一共 [`TIDY_STEPS`] 步、
+/// 归档 10 条。挑的条目散在好几个文件里，一个提交改好几个文件。提议不计时，只量批准
+/// （排队、索引带到 HEAD、逐步查版本号、改文件、提交、增量索引）。全公司的记忆不够 15 条时不量。
+async fn measure_tidy(
+    repo: &ContextRepo,
+    store: &Store,
+    opts: &AcceptOptions,
+) -> Result<Option<Percentiles>> {
+    let corpus = tcms_search::Corpus::load(store).await?;
+    let memories: Vec<&str> = corpus
+        .items()
+        .iter()
+        .filter(|it| it.scope == Scope::Org && it.kind == Kind::Memory)
+        .map(|it| it.id.as_str())
+        .collect();
+    let rounds = ACCEPTS.min(memories.len() / 15);
+    if rounds == 0 {
+        return Ok(None);
+    }
+    // 人发起：岗位空着。
+    let by = Identity {
+        token_id: "bench".to_owned(),
+        name: "bench".to_owned(),
+        role: String::new(),
+        team: None,
+        projects: Vec::new(),
+    };
+    let mut took = Vec::with_capacity(rounds);
+    for pick in memories.chunks_exact(15).take(rounds) {
+        let mut steps: Vec<TidyStep> = pick[..10]
+            .chunks_exact(2)
+            .map(|pair| TidyStep::Merge {
+                keep: StepRef::new(pair[0]),
+                merge: vec![StepRef::new(pair[1])],
+            })
+            .collect();
+        steps.extend(pick[10..].iter().map(|id| TidyStep::Archive {
+            id: (*id).to_owned(),
+            revision: None,
+            reason: "stale".to_owned(),
+        }));
+        ensure!(steps.len() == TIDY_STEPS, "整理的步数不对");
+        let args = TidyArgs {
+            scope: None,
+            steps,
+            reason: "基准".to_owned(),
+        };
+        let p = tcms_write::propose_tidy(store, &corpus, &args, &by).await?;
+        let t = Instant::now();
+        let a = tcms_write::accept(repo, store, &p.proposal_id, opts).await?;
+        took.push(t.elapsed());
+        ensure!(
+            a.tidy
+                .is_some_and(|t| t.skipped == 0 && t.merged == 5 && t.archived == 5),
+            "批准整理提议的结果不对"
+        );
+    }
+    Ok(Some(percentiles(took)))
+}
+
 fn mb(kb: Option<u64>) -> String {
     match kb {
         Some(kb) => format!("约 {:.0} MB", kb as f64 / 1024.0),
@@ -192,6 +267,8 @@ struct Measured {
     identify: Percentiles,
     propose: Percentiles,
     accept: Percentiles,
+    /// 批准一条整理提议（[`TIDY_STEPS`] 步）。全公司的记忆不够时没量。
+    tidy: Option<Percentiles>,
     save_file: Percentiles,
     add_asset: Percentiles,
     read_asset: Percentiles,
@@ -543,6 +620,8 @@ async fn measure(
         ensure!(bytes.len() > 100 * 1024, "附件读得不对");
     }
 
+    let tidy = measure_tidy(repo, store, &opts).await?;
+
     // 多人同时改：一个房间 10 个人，转发一个改动。
     let relay = tcms_review::relay_bench(RELAY_PEERS, requests);
     // 有没写进去的改动时每秒最多一次：把整份文档编码好、准备存进 PostgreSQL（不含写库）。
@@ -565,6 +644,7 @@ async fn measure(
         identify: percentiles(identify),
         propose: percentiles(propose),
         accept: percentiles(accept),
+        tidy,
         save_file: percentiles(save_file),
         add_asset: percentiles(add_asset),
         read_asset: percentiles(read_asset),

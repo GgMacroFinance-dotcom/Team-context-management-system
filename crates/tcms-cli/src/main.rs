@@ -117,7 +117,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// 列出 agent 的提议（默认只列待审核的）；写了 id 时看这一条：理由、证据、相近的条目和批准以后差在哪里。
+    /// 列出 agent 的提议（默认只列待审核的）；写了 id 时看这一条：理由、证据、相近的条目和批准以后差在哪里
+    /// （整理提议列出每一步，待审核时写明批准时哪几步会跳过）。
     Proposals {
         /// 提议 id，形如 prop_ 加 26 位。
         id: Option<String>,
@@ -148,6 +149,9 @@ enum Command {
         /// 备注，记进审计。
         #[arg(long)]
         note: Option<String>,
+        /// 整理提议：去掉这几步再批准（从 1 数，逗号隔开，比如 --skip 2,3）。版本号对不上的那步不用写，会自己跳过。
+        #[arg(long, value_delimiter = ',')]
+        skip: Vec<usize>,
         /// 用 JSON 输出。
         #[arg(long)]
         json: bool,
@@ -177,6 +181,33 @@ enum Command {
     /// 系统找的晋升候选：几个岗位（或团队、项目）都写了的相近条目，和最近用得多的岗位、团队、项目条目，
     /// 建议提到哪里。只是列出来，挑一条用 tcms promote 发起。
     SuggestPromotions {
+        /// 用 JSON 输出。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 系统找的整理候选：同一个范围里相近的记忆（memory），每组建议留一条、其余并进去。
+    /// 只是列出来，挑好以后用 tcms tidy 发起。
+    SuggestTidy {
+        /// 用 JSON 输出。
+        #[arg(long)]
+        json: bool,
+    },
+    /// 整理：一次合并、归档一个范围里的一批记忆（memory），做成一条提议，要再批准一次才生效。
+    /// 只有两种步骤：--merge（几条说同一件事，第一条原样留下，其余归档）和 --archive（归档一条）。
+    /// 一次最多归档这个范围里记忆的五分之一，最多 50 步。发起的人从环境变量 TCMS_ACTOR（没设时 USER）读。
+    Tidy {
+        /// 管哪个范围（role:<岗位>、team:<团队>、project:<项目>、org）。不写时用第一条的范围。
+        #[arg(long)]
+        scope: Option<String>,
+        /// 合并：<留下的>,<并进去的>,…，比如 --merge ctx_a,ctx_b,ctx_c 留 ctx_a，归档 ctx_b、ctx_c。可以写多次。
+        #[arg(long)]
+        merge: Vec<String>,
+        /// 归档：<id>:<理由>，理由只能是 stale（过时）、done（做完了）、wrong（写错了）。可以写多次。
+        #[arg(long)]
+        archive: Vec<String>,
+        /// 为什么要整理，审核的人会看到。
+        #[arg(long)]
+        reason: String,
         /// 用 JSON 输出。
         #[arg(long)]
         json: bool,
@@ -360,6 +391,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             file,
             over,
             note,
+            skip,
             json,
         } => {
             let repo = open_repo(&cli.repo)?;
@@ -375,6 +407,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     file,
                     over,
                     note,
+                    skip,
                     json,
                 },
             )
@@ -414,6 +447,32 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let repo = open_repo(&cli.repo)?;
             let store = connect(&cli.schema).await?;
             proposals::suggest_promotions(&repo, &store, json).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::SuggestTidy { json } => {
+            let store = connect(&cli.schema).await?;
+            proposals::suggest_tidy(&store, json).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Tidy {
+            scope,
+            merge,
+            archive,
+            reason,
+            json,
+        } => {
+            let store = connect(&cli.schema).await?;
+            proposals::tidy(
+                &store,
+                proposals::TidyArgs {
+                    scope,
+                    merge,
+                    archive,
+                    reason,
+                    json,
+                },
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Reject { id, note } => {
