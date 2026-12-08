@@ -290,6 +290,15 @@ impl Store {
         Ok(row.map(|r| item_row(&r)))
     }
 
+    /// 一次取几条（不管状态），按 id 排。没有的不在结果里。
+    pub async fn get_items(&self, ids: &[String]) -> Result<Vec<ItemRow>> {
+        let rows = sqlx::query(select_row!("WHERE id = ANY($1) ORDER BY id"))
+            .bind(ids)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.iter().map(item_row).collect())
+    }
+
     /// 待复核的生效条目：复核日期在 `today`（YYYY-MM-DD）往后 `within_days` 天当天或之前（0 是今天以前到期的），日期早的在前。
     pub async fn items_due(&self, today: &str, within_days: i32) -> Result<Vec<ItemRow>> {
         let rows = sqlx::query(select_row!(

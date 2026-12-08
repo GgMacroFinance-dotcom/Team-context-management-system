@@ -23,14 +23,17 @@ pub enum Action {
     Supersede,
     /// 归档（从文件里删掉那一条）。
     Archive,
+    /// 整理：一个范围里的几步合并、归档，只动 `memory`（步骤在 [`NewProposal::ops`]）。只有人发起，agent 提不了。
+    Tidy,
 }
 
 impl Action {
-    pub const ALL: [Action; 4] = [
+    pub const ALL: [Action; 5] = [
         Action::Create,
         Action::Update,
         Action::Supersede,
         Action::Archive,
+        Action::Tidy,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -39,12 +42,13 @@ impl Action {
             Action::Update => "update",
             Action::Supersede => "supersede",
             Action::Archive => "archive",
+            Action::Tidy => "tidy",
         }
     }
 
-    /// 要不要指定一条已有的。
+    /// 要不要指定一条已有的。整理的目标在每一步里，提议本身不指定。
     pub fn needs_item(self) -> bool {
-        self != Action::Create
+        !matches!(self, Action::Create | Action::Tidy)
     }
 }
 
@@ -55,7 +59,9 @@ impl FromStr for Action {
         Action::ALL
             .into_iter()
             .find(|a| a.as_str() == s)
-            .ok_or_else(|| format!("不认识的 action {s}，可选：create、update、supersede、archive"))
+            .ok_or_else(|| {
+                format!("不认识的 action {s}，可选：create、update、supersede、archive、tidy")
+            })
     }
 }
 
@@ -112,6 +118,8 @@ pub struct NewProposal {
     pub conflicts: serde_json::Value,
     pub content_hash: String,
     pub redacted: i32,
+    /// 整理提议的步骤（JSON 数组），别的动作是 `None`。
+    pub ops: Option<serde_json::Value>,
     /// 提议时 agent 手上的条目（服务记的）。没有记录时为空。
     pub seen: Option<ProposalSeen>,
 }
@@ -144,6 +152,8 @@ pub struct ProposalRow {
     pub decision_note: Option<String>,
     pub result_item: Option<String>,
     pub result_commit: Option<String>,
+    /// 整理提议的步骤，别的动作是 `None`。
+    pub ops: Option<serde_json::Value>,
     /// 提议时 agent 手上的条目（服务记的）。没有记录时为空。
     pub seen: Option<ProposalSeen>,
 }
@@ -156,7 +166,7 @@ macro_rules! select_proposal {
             "reason, evidence, conflicts, content_hash, redacted, proposer_token, proposer_name, proposer_role, ",
             "status, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), ",
             "to_char(decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), ",
-            "decided_by, decision_note, result_item, result_commit, seen FROM proposals ",
+            "decided_by, decision_note, result_item, result_commit, ops, seen FROM proposals ",
             $tail
         )
     };
@@ -189,9 +199,10 @@ fn row(r: &PgRow) -> ProposalRow {
         decision_note: r.get(22),
         result_item: r.get(23),
         result_commit: r.get(24),
+        ops: r.get(25),
         // 写进去的都是 ProposalSeen；读不懂的当没有记录，不让整条提议读不出来。
         seen: r
-            .get::<Option<serde_json::Value>, _>(25)
+            .get::<Option<serde_json::Value>, _>(26)
             .and_then(|v| serde_json::from_value(v).ok()),
     }
 }
@@ -238,8 +249,8 @@ impl Store {
         let inserted = sqlx::query(
             "INSERT INTO proposals (id, action, item_id, base_revision, scope, kind, title, body, tags,
                 review_by, reason, evidence, conflicts, content_hash, redacted,
-                proposer_token, proposer_name, proposer_role, seen)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+                proposer_token, proposer_name, proposer_role, ops, seen)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
              ON CONFLICT (content_hash) WHERE status = 'open' DO NOTHING",
         )
         .bind(&id)
@@ -260,6 +271,7 @@ impl Store {
         .bind(&who.token_id)
         .bind(&who.name)
         .bind(&who.role)
+        .bind(&p.ops)
         .bind(
             p.seen
                 .as_ref()
@@ -428,6 +440,43 @@ impl Decision {
         .execute(&mut *self.tx)
         .await?;
         let detail = serde_json::json!({"item": item, "commit": commit, "note": note});
+        audit(
+            &mut self.tx,
+            actor,
+            "proposal.accept",
+            &self.proposal.id,
+            detail,
+        )
+        .await?;
+        notify_proposals(&mut self.tx).await?;
+        let r = sqlx::query(select_proposal!("WHERE id = $1"))
+            .bind(&self.proposal.id)
+            .fetch_one(&mut *self.tx)
+            .await?;
+        self.tx.commit().await?;
+        Ok(row(&r))
+    }
+
+    /// 记下整理提议接受了：提交 `commit`，`summary` 是做了哪几步、跳过哪几步和为什么（记进审计）。
+    /// 整理不写成某一条，`result_item` 空着。
+    pub async fn accept_tidy(
+        mut self,
+        actor: &str,
+        note: Option<&str>,
+        commit: &str,
+        summary: serde_json::Value,
+    ) -> Result<ProposalRow> {
+        sqlx::query(
+            "UPDATE proposals SET status = 'accepted', decided_at = now(), decided_by = $2,
+                decision_note = $3, result_commit = $4 WHERE id = $1",
+        )
+        .bind(&self.proposal.id)
+        .bind(actor)
+        .bind(note)
+        .bind(commit)
+        .execute(&mut *self.tx)
+        .await?;
+        let detail = serde_json::json!({"commit": commit, "note": note, "tidy": summary});
         audit(
             &mut self.tx,
             actor,

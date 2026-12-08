@@ -1,5 +1,5 @@
 //! `tcms proposals`、`tcms accept`、`tcms reject`：人处理 agent 的提议（`docs/spec.md` 第 5 节、6.2）。
-//! `tcms promote`：人发起晋升，做成一条提议。
+//! `tcms promote`：人发起晋升，做成一条提议。`tcms tidy`、`tcms suggest-tidy`：人发起整理提议、看系统找的整理候选。
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -10,7 +10,10 @@ use serde_json::json;
 use tcms_core::Scope;
 use tcms_git::{ContextRepo, Remote};
 use tcms_store::{HeldFrom, Identity, ItemRow, ProposalRow, Store};
-use tcms_write::{AcceptOptions, Conflict, DiffLine, HeldView, held_ids, held_view, proposal_diff};
+use tcms_write::{
+    AcceptOptions, Conflict, DiffLine, HeldView, StepRef, StepResult, TidyStep, held_ids,
+    held_view, proposal_diff,
+};
 
 use crate::{actor, author};
 
@@ -48,6 +51,7 @@ fn action_word(a: &str) -> &str {
         "update" => "修改",
         "supersede" => "取代",
         "archive" => "归档",
+        "tidy" => "整理",
         other => other,
     }
 }
@@ -113,6 +117,9 @@ pub async fn show(store: &Store, id: &str, json: bool) -> Result<()> {
     let Some(p) = store.get_proposal(id).await? else {
         bail!("没有这条提议：{id}");
     };
+    if p.action == "tidy" {
+        return show_tidy(store, &p, json).await;
+    }
     let current: Option<ItemRow> = match &p.item_id {
         Some(item) => store.get_item(item).await?,
         None => None,
@@ -290,6 +297,8 @@ pub struct AcceptArgs {
     pub file: Option<String>,
     pub over: Option<i32>,
     pub note: Option<String>,
+    /// 整理提议：去掉这几步（从 1 数）。
+    pub skip: Vec<usize>,
     pub json: bool,
 }
 
@@ -322,6 +331,7 @@ pub async fn accept(
         over_revision: a.over,
         note: a.note,
         remote,
+        skip: a.skip,
     };
     let done = tcms_write::accept(repo, store, &a.id, &opts).await?;
     if a.json {
@@ -334,7 +344,28 @@ pub async fn accept(
                 "path": done.path,
                 "already_applied": done.already_applied,
                 "remote": done.remote,
+                "tidy": done.tidy,
             }))?
+        );
+    } else if let Some(t) = &done.tidy {
+        if done.already_applied {
+            println!(
+                "{} 之前已经做过了（提交 {}），这次只记下接受。",
+                a.id, done.commit
+            );
+        } else {
+            println!(
+                "已接受 {}：{}，提交 {}，改了 {}。",
+                a.id,
+                done.proposal.scope,
+                done.commit,
+                t.files.join("、")
+            );
+        }
+        println!("{}。", t.summary());
+        println!(
+            "要撤销：git revert {}，再 tcms reindex（标题回来，索引按恢复记）。",
+            done.commit
         );
     } else if done.already_applied {
         println!(
@@ -357,6 +388,210 @@ pub async fn accept(
     {
         crate::print_remote(r);
     }
+    Ok(())
+}
+
+/// 人发起的提议：岗位空着，是人提的，不是哪个岗位的 agent（不占 agent 的 20 条）。
+fn human() -> Identity {
+    Identity {
+        token_id: "cli".to_owned(),
+        name: actor(),
+        role: String::new(),
+        team: None,
+        projects: Vec::new(),
+    }
+}
+
+/// 看一条整理提议：每一步；待审核时照现在的索引写明批准时哪几步会跳过、为什么。
+async fn show_tidy(store: &Store, p: &ProposalRow, json: bool) -> Result<()> {
+    let open = p.status == "open";
+    let steps: Vec<StepResult> = if open {
+        tcms_write::tidy_preview(store, p).await?
+    } else {
+        tcms_write::tidy_ops(p)
+            .map_err(anyhow::Error::msg)?
+            .into_iter()
+            .enumerate()
+            .map(|(i, op)| StepResult {
+                step: i + 1,
+                op,
+                done: true,
+                reason: None,
+            })
+            .collect()
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"proposal": p, "steps": steps}))?
+        );
+        return Ok(());
+    }
+    println!("{}  {}  整理  {}", p.id, status_word(&p.status), p.scope);
+    println!("{}", p.title);
+    let who = if p.proposer_role.is_empty() {
+        "审核的人".to_owned()
+    } else {
+        format!("岗位 {}", p.proposer_role)
+    };
+    println!(
+        "提议人：{}（{}，{who}），{} UTC",
+        p.proposer_name, p.proposer_token, p.created_at
+    );
+    println!("理由：{}", p.reason);
+    if p.redacted > 0 {
+        println!("脱敏：抹掉了 {} 处像密钥的内容", p.redacted);
+    }
+    if !open {
+        println!(
+            "处理：{} 于 {} UTC{}{}",
+            p.decided_by.as_deref().unwrap_or("-"),
+            p.decided_at.as_deref().unwrap_or("-"),
+            p.decision_note
+                .as_deref()
+                .map(|n| format!("，备注：{n}"))
+                .unwrap_or_default(),
+            p.result_commit
+                .as_deref()
+                .map(|c| format!("，提交 {c}（做了哪几步、跳过哪几步写在提交信息里）"))
+                .unwrap_or_default()
+        );
+    }
+    println!();
+    println!(
+        "{}",
+        if open {
+            "步骤（批准时版本号对不上的那步跳过，其余照做，一次提交）："
+        } else {
+            "步骤："
+        }
+    );
+    for s in &steps {
+        match &s.reason {
+            Some(why) => println!("  {}. {}\n     会跳过：{why}", s.step, s.op.describe()),
+            None => println!("  {}. {}", s.step, s.op.describe()),
+        }
+    }
+    if open {
+        println!();
+        println!(
+            "批准：tcms accept {}（--skip 2,3 去掉几步）；不要：tcms reject {}",
+            p.id, p.id
+        );
+    }
+    Ok(())
+}
+
+pub struct TidyArgs {
+    pub scope: Option<String>,
+    /// 每个是 `<留下的>,<并进去的>,...`。
+    pub merge: Vec<String>,
+    /// 每个是 `<id>:<stale|done|wrong>`。
+    pub archive: Vec<String>,
+    pub reason: String,
+    pub json: bool,
+}
+
+/// `tcms tidy`：人发起一条整理提议（`docs/spec.md` 第 5 节“整理”），合并在前、归档在后，打印它的 id。
+pub async fn tidy(store: &Store, a: TidyArgs) -> Result<()> {
+    let mut steps = Vec::with_capacity(a.merge.len() + a.archive.len());
+    for m in &a.merge {
+        let ids: Vec<&str> = m
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        match ids.as_slice() {
+            [keep, rest @ ..] if !rest.is_empty() => steps.push(TidyStep::Merge {
+                keep: StepRef::new(*keep),
+                merge: rest.iter().map(|id| StepRef::new(*id)).collect(),
+            }),
+            _ => bail!("--merge 要写 <留下的>,<并进去的>,…（至少两条）：{m}"),
+        }
+    }
+    for x in &a.archive {
+        let Some((id, why)) = x.split_once(':') else {
+            bail!(
+                "--archive 要写 <id>:<理由>，理由是 stale（过时）、done（做完了）、wrong（写错了）：{x}"
+            );
+        };
+        steps.push(TidyStep::Archive {
+            id: id.trim().to_owned(),
+            revision: None,
+            reason: why.trim().to_owned(),
+        });
+    }
+    if steps.is_empty() {
+        bail!("至少写一个 --merge 或 --archive");
+    }
+    let index = crate::read::load(store).await?;
+    let args = tcms_write::TidyArgs {
+        scope: a.scope,
+        steps,
+        reason: a.reason,
+    };
+    let p = tcms_write::propose_tidy(store, index.corpus(), &args, &human()).await?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&p)?);
+    } else if p.duplicate {
+        println!("一样的整理已经有一条在等审核：{}。", p.proposal_id);
+    } else {
+        println!(
+            "已做成整理提议 {}：{}（批准以后归档 {} 条，这个范围一次最多 {} 条）。",
+            p.proposal_id, p.title, p.archives, p.max_archive
+        );
+        for (i, op) in p.steps.iter().enumerate() {
+            println!("  {}. {}", i + 1, op.describe());
+        }
+        println!(
+            "用 tcms accept {} 批准（--skip 2,3 去掉几步），或在审核页处理。",
+            p.proposal_id
+        );
+    }
+    Ok(())
+}
+
+/// `tcms suggest-tidy`：系统找的整理候选，同一范围里相近的记忆（`docs/spec.md` 第 5 节“整理”）。只列出来，不提议。
+pub async fn suggest_tidy(store: &Store, json: bool) -> Result<()> {
+    let index = crate::read::load(store).await?;
+    let found = tcms_write::tidy_candidates(index.corpus());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({ "scopes": found }))?
+        );
+        return Ok(());
+    }
+    if found.is_empty() {
+        println!("现在没有可以整理的记忆（同一个范围里没有相近的）。");
+        return Ok(());
+    }
+    for s in &found {
+        println!(
+            "{}：{} 条记忆，一次最多归档 {} 条；{} 组相近的（“留”是建议留下的，最近改过的那条）：",
+            s.scope,
+            s.memories,
+            s.max_archive,
+            s.groups.len()
+        );
+        for g in &s.groups {
+            println!();
+            for it in &g.items {
+                println!(
+                    "  {} {}  第 {} 版  {}  （{}）",
+                    if it.id == g.keep { "留" } else { "  " },
+                    it.id,
+                    it.revision,
+                    it.title,
+                    it.path
+                );
+            }
+        }
+        println!();
+    }
+    println!(
+        "挑好每组留哪条：tcms tidy --merge <留下的>,<并进去的>,… [--archive <id>:stale|done|wrong] --reason \"...\"，批准以后才生效。"
+    );
     Ok(())
 }
 
@@ -386,15 +621,7 @@ pub async fn promote(
             }
         }
     };
-    // 岗位空着：是人提的，不是哪个岗位的 agent。
-    let by = Identity {
-        token_id: "cli".to_owned(),
-        name: actor(),
-        role: String::new(),
-        team: None,
-        projects: Vec::new(),
-    };
-    let p = tcms_write::promote(store, &index, id, &to, reason, teams.as_ref(), &by).await?;
+    let p = tcms_write::promote(store, &index, id, &to, reason, teams.as_ref(), &human()).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&p)?);
     } else if p.duplicate {

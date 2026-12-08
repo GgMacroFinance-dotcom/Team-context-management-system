@@ -110,12 +110,15 @@ pub fn list() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "context_read",
-            "按 id 读一条的全文和属性；给 revision 时读那个版本。被取代的条目会写明被哪条取代。",
+            "按 id 读一条的全文和属性；给 revision 时读那个版本。被取代的条目会写明被哪条取代。\
+             长的条目可以先用 max_chars 读一段，需要再把返回的 next_offset 作 offset 接着读。",
             schema(json!({
                 "type": "object",
                 "properties": {
                     "id": {"type": "string", "description": "条目 id，形如 ctx_ 加 26 位"},
-                    "revision": {"type": "integer", "minimum": 1, "description": "版本号，不写时读最新的"}
+                    "revision": {"type": "integer", "minimum": 1, "description": "版本号，不写时读最新的"},
+                    "max_chars": {"type": "integer", "minimum": 1, "description": "这次最多读正文的几个字，不写时读到结尾"},
+                    "offset": {"type": "integer", "minimum": 0, "description": "从正文的第几个字读起（从 0 数），默认 0"}
                 },
                 "required": ["id"]
             })),
@@ -362,9 +365,30 @@ fn search(live: &Live, who: &Identity, a: SearchArgs) -> Outcome {
 struct ReadArgs {
     id: String,
     revision: Option<i32>,
+    /// 这次最多读正文的几个字，不写时读到结尾。
+    max_chars: Option<usize>,
+    /// 从正文的第几个字读起（从 0 数），默认 0。
+    offset: Option<usize>,
+}
+
+/// 按字（Unicode 字符，`chars()`，和标题 200 字、正文 2 万字一个算法）切正文：从第 `offset` 个字起，
+/// 最多 `max_chars` 个字。返回这一段、正文一共几个字、下一段从第几个字起（读完了是 `None`）。
+/// `offset` 超过长度时是空的一段，没有下一段。
+fn segment(body: &str, offset: usize, max_chars: Option<usize>) -> (&str, usize, Option<usize>) {
+    let total = body.chars().count();
+    let start = offset.min(total);
+    let end = max_chars.map_or(total, |m| start.saturating_add(m).min(total));
+    // 第 n 个字在第几个字节；切在字的边界上，不会切坏一个字。
+    let byte = |n: usize| body.char_indices().nth(n).map_or(body.len(), |(i, _)| i);
+    let part = &body[byte(start)..byte(end)];
+    (part, total, (end < total).then_some(end))
 }
 
 async fn read(live: &Live, who: &Identity, conversation: Option<&str>, a: ReadArgs) -> Outcome {
+    if a.max_chars == Some(0) {
+        return Err("max_chars 要大于 0；不写时读到结尾".to_owned());
+    }
+    let offset = a.offset.unwrap_or(0);
     let missing = || format!("没有这一条：{}", a.id);
     // 数据库按令牌的范围拦一道（行级安全），这里再查一遍：现在这一版和要的那个版本当时所在的范围都要看得到。
     // 看不到和不存在回答一样。
@@ -385,9 +409,14 @@ async fn read(live: &Live, who: &Identity, conversation: Option<&str>, a: ReadAr
     if !visible(&current.scope) || !visible(&version.scope) {
         return Err(missing());
     }
-    live.record_uses(&who.role, [current.id.as_str()]);
+    // 分段读时只在从头读的那次记用到了一次，接着读的不再记。
+    if offset == 0 {
+        live.record_uses(&who.role, [current.id.as_str()]);
+    }
+    // 手上有哪些条目（提议时抄进去，C6）：分段读的每一段都是同一条同一版，记一次就行，重复记不多占地方。
     live.held()
         .record_read(&who.token_id, conversation, &version.id, version.revision);
+    let (body, total_chars, next_offset) = segment(&version.body, offset, a.max_chars);
     // 被哪条取代了（只说调用者看得到的）。
     let index = live.current();
     let superseded_by: Vec<&str> = index
@@ -407,7 +436,9 @@ async fn read(live: &Live, who: &Identity, conversation: Option<&str>, a: ReadAr
         "kind": version.kind,
         "scope": version.scope,
         "title": version.title,
-        "body": version.body,
+        "body": body,
+        "total_chars": total_chars,
+        "next_offset": next_offset,
         "tags": version.tags,
         "owner": version.owner,
         "review_by": version.review_by,
@@ -455,5 +486,42 @@ async fn propose(
         Ok(p) => serde_json::to_value(&p).map_err(internal),
         Err(ProposeError::Invalid(msg)) => Err(msg),
         Err(e) => Err(internal(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segment_by_chars() {
+        let body = "周报a😀表格\n日期";
+        assert_eq!(body.chars().count(), 9);
+        // 不写 max_chars、offset 是 0：原样给全文。
+        assert_eq!(segment(body, 0, None), (body, 9, None));
+        // 按字切，多字节的字（中文 3 字节、表情 4 字节）不切坏。
+        assert_eq!(segment(body, 0, Some(3)), ("周报a", 9, Some(3)));
+        assert_eq!(segment(body, 3, Some(1)), ("😀", 9, Some(4)));
+        assert_eq!(segment(body, 4, Some(5)), ("表格\n日期", 9, None));
+        assert_eq!(segment(body, 4, Some(100)), ("表格\n日期", 9, None));
+        // 只写 offset：读到结尾。
+        assert_eq!(segment(body, 7, None), ("日期", 9, None));
+        // offset 正好在结尾或者超过：空的一段，没有下一段。
+        assert_eq!(segment(body, 9, Some(3)), ("", 9, None));
+        assert_eq!(segment(body, 1000, None), ("", 9, None));
+        assert_eq!(segment(body, usize::MAX, Some(usize::MAX)), ("", 9, None));
+        assert_eq!(segment("", 0, Some(1)), ("", 0, None));
+        // 一段一段接着读，拼起来和全文一样。
+        for max in 1..=10 {
+            let (mut offset, mut joined) = (Some(0), String::new());
+            while let Some(o) = offset {
+                let (part, total, next) = segment(body, o, Some(max));
+                assert_eq!(total, 9);
+                assert!(part.chars().count() <= max);
+                joined.push_str(part);
+                offset = next;
+            }
+            assert_eq!(joined, body);
+        }
     }
 }

@@ -8,7 +8,7 @@
   let dueWithin = 0;
   const itemFilter = { scope: "", kind: "", q: "" };
 
-  const ACTION = { create: "新建", update: "修改", supersede: "取代", archive: "归档" };
+  const ACTION = { create: "新建", update: "修改", supersede: "取代", archive: "归档", tidy: "整理" };
   const STATUS = { open: "待审核", accepted: "已接受", rejected: "已拒绝" };
   const KIND = {
     rule: "规则", decision: "决定", fact: "事实", term: "术语",
@@ -225,6 +225,7 @@
       else if (tab === "items") await (parts[1] ? showItem(parts[1]) : showItems());
       else if (tab === "files" && parts.length > 1) { setTab("items"); await showFile(parts.slice(1).join("/")); }
       else if (tab === "promotions") await showPromotions();
+      else if (tab === "tidy") await showTidy();
       else if (tab === "proposals") await (parts[1] ? showProposal(parts[1]) : showProposals());
       else location.hash = "#/proposals";
     } catch (e) {
@@ -269,6 +270,7 @@
   // flash：刚做完的操作的结果，显示在标题下面（处理完以后“处理”那一块就不在了）。
   async function showProposal(id, flash) {
     const d = await api("GET", `/api/proposals/${enc(id)}`);
+    if (d.tidy) return showTidyProposal(d, flash);
     const p = d.proposal;
     const cur = d.current;
     const open = p.status === "open";
@@ -1343,6 +1345,190 @@
     h("div", { class: "actions" }, go),
     note,
     h("p", { class: "muted small" }, hint));
+  }
+
+  // ---------- 整理提议 ----------
+
+  const ARCHIVE_WHY = { stale: "过时", done: "做完了", wrong: "写错了" };
+  // 步骤里的一条：链到条目页，带提议时的版本号。
+  const opItem = (it) => h("span", {},
+    h("a", { href: `#/items/${enc(it.id)}` }, it.title || it.id),
+    h("span", { class: "muted small" }, `（${it.id}，第 ${it.revision} 版）`));
+  const joined = (nodes) => nodes.flatMap((n, i) => (i ? ["、", n] : [n]));
+  const stepText = (op) => (op.op === "merge"
+    ? ["合并：留 ", opItem(op.keep), "，并进去的归档：", ...joined(op.merge.map(opItem))]
+    : [`归档（${ARCHIVE_WHY[op.reason] || op.reason}）：`, opItem(op)]);
+
+  // 整理提议：一步一行。待审核时打开就标出哪几步会因为版本号对不上被跳过（勾不上），能做的默认勾上，可以勾掉几步再批准。
+  function showTidyProposal(d, flash) {
+    const p = d.proposal;
+    const open = p.status === "open";
+    const steps = d.tidy.steps;
+    const status = h("div", { id: "action-status" });
+    const parts = [
+      h("div", { class: "crumbs" }, h("a", { href: "#/proposals" }, "← 提议列表")),
+      h("h1", {}, p.title),
+      h("div", { class: "badges" },
+        badge(STATUS[p.status] || p.status, p.status), badge("整理"), badge(p.scope), badge(kindWord(p.kind))),
+      flash ? h("div", { class: "note ok", role: "status" }, flash) : null,
+      h("div", { class: "panel" }, fields([
+        ["提议人", p.proposer_role
+          ? `${p.proposer_name}（${p.proposer_token}，岗位 ${p.proposer_role}）`
+          : `${p.proposer_name}（${p.proposer_token}，审核的人）`],
+        ["提的时间", `${p.created_at} UTC`],
+        ["范围", p.scope],
+        ["理由", p.reason],
+        ["脱敏", p.redacted ? `抹掉了 ${p.redacted} 处像密钥的内容` : null],
+        ["处理", open ? null : `${STATUS[p.status]}：${p.decided_by || "-"}，${p.decided_at || "-"} UTC${p.decision_note ? "，备注：" + p.decision_note : ""}`],
+        ["提交", p.result_commit ? h("code", {}, p.result_commit) : null],
+      ])),
+      h("p", { class: "muted small" }, open
+        ? "只动这个范围里的记忆：合并时留下的那条原样不动，其余归档；归档就是从文件里删掉那一条，git 里留着历史，要撤销就 revert 那个提交。批准时逐步查版本号，对不上的那步跳过（下面已经标出来），其余照做，做成一个提交，提交信息一步一行。"
+        : "做了哪几步、跳过哪几步和为什么，写在提交信息里。"),
+      h("h2", {}, `步骤（${steps.length} 步）`),
+    ];
+    const boxes = [];
+    const go = open ? h("button", { type: "button", class: "primary", id: "tidy-accept" }) : null;
+    const refresh = () => {
+      const n = boxes.filter((b) => b.checked).length;
+      go.textContent = `接受勾上的 ${n} 步`;
+      go.disabled = n === 0;
+    };
+    parts.push(h("ol", { class: "tidy-steps" }, steps.map((s) => {
+      const box = open
+        ? h("input", { type: "checkbox", class: "step-on", "data-step": s.step, checked: s.done, disabled: !s.done, onchange: refresh })
+        : null;
+      if (box) boxes.push(box);
+      return h("li", { class: "tidy-step", "data-step": s.step },
+        h("label", {}, box, h("span", {}, stepText(s.op))),
+        open && s.reason ? h("div", { class: "note warn skip-reason" }, `会跳过：${s.reason}`) : null);
+    })));
+    if (!open) return render(...parts);
+
+    const busy = (on) => box.querySelectorAll("button").forEach((b) => { b.disabled = on; });
+    async function send(path, body, ok) {
+      busy(true);
+      status.replaceChildren(h("p", { class: "muted" }, "正在处理…"));
+      try {
+        const r = await api("POST", path, body);
+        await showProposal(p.id, ok(r));
+      } catch (e) {
+        busy(false);
+        refresh();
+        if (e.status === 401) return;
+        status.replaceChildren(h("div", { class: "note err", role: "alert" }, e.message));
+      }
+    }
+    go.addEventListener("click", () => {
+      // 只报人勾掉的；会跳过的那几步批准时自己跳过，原因照实写。
+      const skip = boxes.filter((b) => !b.checked && !b.disabled).map((b) => Number(b.dataset.step));
+      send(`/api/proposals/${enc(p.id)}/accept`, { skip }, (r) =>
+        `已接受：${r.tidy_summary}，提交 ${short(r.commit)}${r.already_applied ? "（之前已经做过了，这次只记下接受）" : ""}${remoteNote(r.remote)}。`);
+    });
+    const why = h("input", { type: "text", id: "reject-note", placeholder: "比如：这几条说的不是一回事" });
+    const rejectForm = h("form", {
+      class: "stack", hidden: true, id: "reject-form",
+      onsubmit: (ev) => {
+        ev.preventDefault();
+        send(`/api/proposals/${enc(p.id)}/reject`, { note: why.value }, () => "已拒绝。");
+      },
+    },
+    h("label", {}, "为什么拒绝（记进审计）", why),
+    h("div", { class: "actions" }, h("button", { type: "submit", class: "danger" }, "拒绝这条提议")));
+    const box = h("div", { class: "panel" },
+      h("div", { class: "actions" },
+        go,
+        h("button", { type: "button", class: "danger", id: "reject", onclick: () => { rejectForm.hidden = !rejectForm.hidden; } }, "拒绝")),
+      rejectForm);
+    refresh();
+    parts.push(h("h2", {}, "处理"), box, status);
+    render(...parts);
+  }
+
+  // ---------- 可以整理的 ----------
+
+  // 系统找的整理候选：同一个范围里相近的记忆。每组挑一条留下（或者这组先不动），一个范围做成一条整理提议，批准以后才生效。
+  async function showTidy() {
+    const data = await api("GET", "/api/tidy");
+    const sections = data.scopes.map((s, si) => {
+      const picks = [];
+      const groups = s.groups.map((g, gi) => {
+        const name = `keep-${si}-${gi}`;
+        const meta = (it) => h("span", { class: "meta" }, `${it.id} · 第 ${it.revision} 版 · ${it.path}`);
+        if (g.pending) {
+          return h("div", { class: "panel tidy-group", "data-group": gi },
+            g.items.map((it) => h("div", { class: "tidy-item" },
+              h("a", { class: "title", href: `#/items/${enc(it.id)}` }, it.title), meta(it))),
+            h("p", { class: "muted small" }, "这一组已经在一条整理提议里等审核：",
+              h("a", { href: `#/proposals/${enc(g.pending)}` }, g.pending)));
+        }
+        const radios = g.items.map((it) => h("input", { type: "radio", name, value: it.id, checked: it.id === g.keep }));
+        const none = h("input", { type: "radio", name, value: "" });
+        picks.push({ g, radios: [...radios, none] });
+        return h("div", { class: "panel tidy-group", "data-group": gi },
+          g.items.map((it, i) => h("label", { class: "tidy-item" }, radios[i],
+            h("span", {},
+              h("span", { class: "title" }, it.title), " ",
+              h("a", { class: "small", href: `#/items/${enc(it.id)}` }, "打开"),
+              meta(it),
+              it.excerpt ? h("span", { class: "excerpt" }, it.excerpt) : null))),
+          h("label", { class: "tidy-item tidy-none muted" }, none, h("span", {}, "这组先不动")));
+      });
+      let form = null;
+      if (picks.length) {
+        const reason = h("textarea", { id: `tidy-reason-${si}`, class: "reason", rows: 3 });
+        reason.value = "这几组说的是同一件事，每组留一条，其余并进去。";
+        const go = h("button", { type: "submit", class: "secondary tidy-submit" }, "做成一条整理提议");
+        const note = h("div", {});
+        const warn = (m) => note.replaceChildren(h("div", { class: "note warn", role: "alert" }, m));
+        form = h("form", {
+          class: "stack panel", id: `tidy-form-${si}`,
+          onsubmit: async (ev) => {
+            ev.preventDefault();
+            const ref = (it) => ({ id: it.id, revision: it.revision });
+            const steps = [];
+            for (const { g, radios } of picks) {
+              const keep = radios.find((r) => r.checked);
+              if (!keep || !keep.value) continue;
+              steps.push({
+                op: "merge",
+                keep: ref(g.items.find((it) => it.id === keep.value)),
+                merge: g.items.filter((it) => it.id !== keep.value).map(ref),
+              });
+            }
+            if (!steps.length) return warn("每组都选了“这组先不动”，没有要整理的。");
+            if (!reason.value.trim()) return warn("写一句为什么要整理。");
+            go.disabled = true;
+            note.replaceChildren(h("p", { class: "muted" }, "正在提…"));
+            try {
+              const r = await api("POST", "/api/tidy", { scope: s.scope, reason: reason.value, steps });
+              history.pushState(null, "", `#/proposals/${enc(r.proposal_id)}`);
+              setTab("proposals");
+              await showProposal(r.proposal_id, r.duplicate
+                ? "一样的整理已经有一条在等审核，这就是那一条。"
+                : "已做成一条整理提议，批准以后才生效。");
+            } catch (e) {
+              go.disabled = false;
+              if (e.status === 401) return;
+              note.replaceChildren(h("div", { class: "note err", role: "alert" }, e.message));
+            }
+          },
+        },
+        h("label", {}, "理由（审核的人会看到）", reason),
+        h("div", { class: "actions" }, go),
+        note,
+        h("p", { class: "muted small" },
+          `每组留下的那条原样不动，其余归档（提交信息和提议里写并进了哪条）。一次最多归档 ${s.max_archive} 条，多了会挡下，选几组“先不动”分几次提。做成提议以后要再批准一次才生效。`));
+      }
+      return h("section", { class: "tidy-scope", "data-scope": s.scope },
+        h("h2", {}, `${s.scope}：${s.memories} 条记忆，一次最多归档 ${s.max_archive} 条`),
+        groups, form);
+    });
+    render(
+      h("h1", {}, "可以整理的记忆"),
+      h("p", { class: "muted small" },
+        `系统在同一个范围的记忆（memory）里找出说同一件事的几条：标题的词重合一半以上，或标签相近。每组建议留最近改过的那条，你可以换。人写的条目（规则、决定、事实等）不在这里整理，直接改。共 ${data.total} 组${data.total > data.limit ? `，只列前 ${data.limit} 组` : ""}${data.commit ? `；索引到提交 ${short(data.commit)}` : ""}。`),
+      ...(sections.length ? sections : [h("div", { class: "panel" }, h("div", { class: "empty" }, "现在没有可以整理的记忆。"))]));
   }
 
   // ---------- 可以晋升的 ----------

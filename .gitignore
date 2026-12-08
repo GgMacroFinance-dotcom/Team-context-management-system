@@ -4,3 +4,5 @@ target/
 .env
 /tcms-demo/
 /web/editor/node_modules/
+# 评测的结果（evals/README.md），不进仓库。
+/evals-out/

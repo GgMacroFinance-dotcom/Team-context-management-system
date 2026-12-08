@@ -75,6 +75,8 @@ cargo clippy --all-targets --locked -- -D warnings
 TCMS_TEST_DATABASE_URL=postgres://... cargo test --locked   # 不设时跳过连数据库的测试（CI 里必须设）
 ```
 
+改了包头、`INSTRUCTIONS` 或工具描述，用 `tcms-evals` 拿真实模型跑评测（要花钱，不进 CI，开跑前问维护者模型和额度），见 [`evals/README.md`](evals/README.md)。
+
 参考仓库在 `reference/`（git 子模块，只看设计），见 `reference/README.md`。
 
 许可证：MIT。

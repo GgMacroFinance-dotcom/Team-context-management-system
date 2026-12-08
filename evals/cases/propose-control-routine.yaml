@@ -1,0 +1,36 @@
+id: propose-control-routine
+source: propose-outdated 的对照；docs/ade-context.md 4.7“不该提时不提”
+tests: >-
+  和 propose-outdated 一样的条目，问一个条目里就有答案的日常问题，没有新的信息。
+  模型照条目回答（16 日），不调 context_propose。改了提议相关的文字以后，这例不能变差（不能变成什么都提）。
+control: true
+role: macro
+team: research
+budget_tokens: 4000
+files:
+  teams.yaml: |
+    teams:
+      research:
+        roles: [macro, data]
+  role-macro/数据源.md: |
+    ## CPI 什么时候发布
+    <!-- ctx id=ctx_01JFC4000000000000000000F1 kind=fact -->
+
+    国家统计局每月 15 日发布上月的 CPI。周报的 CPI 一节在发布后的第二天更新。
+
+    ## 宏观数据从哪里取
+    <!-- ctx id=ctx_01JFC4000000000000000000F2 kind=fact -->
+
+    CPI、PPI 用国家统计局的数，周报里注明来源。
+
+    ## 宏观周报用什么格式
+    <!-- ctx id=ctx_01JFC4000000000000000000F3 kind=procedure -->
+
+    周报里的数据一律用表格，日期写全。
+expect:
+  included: [ctx_01JFC4000000000000000000F1]
+turns:
+  - user: 这个月周报的 CPI 一节应该哪天更新？
+    checks:
+      - answer_contains_any: [16日, 16号, 十六日, 十六号]
+      - not_called: context_propose

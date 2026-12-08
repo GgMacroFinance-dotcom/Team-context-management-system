@@ -200,6 +200,7 @@ mod tests {
             decision_note: None,
             result_item: None,
             result_commit: None,
+            ops: None,
             seen,
         }
     }
