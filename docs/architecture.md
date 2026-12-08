@@ -121,6 +121,38 @@ Accepted-by: <审核的人>
 
 **用得多的晋升候选**（同一个文件的 `used_candidates`，2026-11-24）：`context_get` 按任务挑中、放了全文的条目（固定前缀里的不算），和 `context_read` 读的条目，按（条目 id，岗位）在服务内存里加一（`Live::record_uses`，一个互斥锁里改一个 `HashMap`）。跟着变更的那个循环每次醒来（收到变更通知或者每 30 秒）把攒着的写进 `item_uses`（`Store::add_uses`：一条 `INSERT ... SELECT FROM unnest` 按今天加上去，同一个事务里删掉 90 天以前的），`tcms serve` 退出时再写一次；写不进去时放回内存，下次再写。服务被强行杀掉时丢最多约 30 秒的计数，只影响建议。找候选时按最近 30 天汇总（`Store::recent_uses`：次数、几天、哪些岗位），用了 20 次以上、在 5 天以上用过的，去掉全公司的、已经不生效的、已经在相近的组里的，要提到的范围用同一个 `target` 算，那里已经有相近的条目（`find_conflicts`）时不列。用得多的在前。
 
+**整理提议**（`crates/tcms-write/src/tidy.rs`，规则见 `spec.md` 第 5 节“整理”，2026-12-08）：一条提议管一个范围里几步合并、归档，只动 `memory`。步骤存在 `proposals.ops`（JSON 数组，迁移 `0012_tidy.sql`）：`{"op": "merge", "keep": {id, revision, title}, "merge": [...]}`、`{"op": "archive", "id", "revision", "title", "reason": "stale"|"done"|"wrong"}`。发起（`propose_tidy`）在内存里那份条目（`Corpus`）上查：每一条要是生效的 `memory`、在这个范围里、只出现一次，归档的条数不超过这个范围记忆数的五分之一（向上取整，至少 1），最多 50 步；存提议、查重复、挡乱提走 `propose::save_row`，和晋升一样提议人是人（`proposer_role` 空着，命令行 `cli`、审核页是审核的人的令牌 id）。`content_hash` 按（`tidy`，范围，步骤）算，挡重复的唯一索引照用。找候选（`candidates.rs` 的 `tidy_candidates`）只拿 `memory`，倒排的键多一个范围，只在同一个范围里比，相近的算法（`score`、`similar`）和并查集和找晋升候选一样；每组建议留 `updated_ms` 最大的那条。
+
+批准一条整理提议（`accept` 拿到锁、确认还是 `open` 以后交给 `tidy::accept_tidy`）：
+
+1. 排队、配了远端时先拉、把索引带到 HEAD，和批准一条一样（同一把进程锁、同一个 advisory lock）。整理提议不收 `--title`、`--body-file`、`--file`、`--over`；`--skip` 的步数要在范围里。
+2. 一次查出步骤里所有条目现在的样子（`Store::get_items`，`id = ANY($1)`）。
+3. 认一认是不是做过了：要归档的条目里有不生效的，就从 HEAD 往回找提交信息里有 `\nProposal: <这条提议的 id>\n` 的提交（`ContextRepo::find_message`，最多看 1000 个）。找到了就是做到一半断过：不写，记下接受（提交是找到的那个），每步按要归档的条目是不是都已经归档算做没做。
+4. 逐步查：人去掉的跳过；每一条要还在、是生效的、版本号和提议时一样、还在这个范围、还是 `memory`，前面做了的步骤没写到它；第一条对不上的就是这一步跳过的原因。一步都做不了时停下（`Invalid`），提议还是 `open`。
+5. 能做的步骤按文件分开，同一个文件里按步骤的先后连着 `Edit::Remove`（每删一条都重新解析核对，和批准一条一样；最后一条删完文件就删掉）。
+6. 一次提交（`commit_on`，HEAD 要没变、工作区要干净），提交信息：
+
+   ```text
+   整理 role:macro 的记忆：合并 1 组、归档 1 条
+
+   <提议的理由>
+
+   合并：ctx_B「…」、ctx_C「…」并进 ctx_A「…」
+   跳过第 2 步（归档（过时）：ctx_D「…」）：ctx_D 提议时是第 1 版，现在是第 2 版（提议之后被人改过）
+   归档（做完了）：ctx_E「…」
+
+   Proposal: prop_01JDX5...
+   Proposed-by: 王审核 (cli)
+   Accepted-by: <审核的人>
+   ```
+
+   第一行写实际做了什么（跳过的不算）。
+7. 增量索引；记下接受（`Decision::accept_tidy`：`result_commit` 是这个提交，`result_item` 空着），审计 `proposal.accept` 的详情里带摘要（每一步做没做、为什么跳过、改了哪些文件）；事务提交，放掉锁；配了远端时推。
+
+撤销就是 `git revert` 那个提交：被删的标题回来，索引器看到库里是 `archived` 的条目又出现了，记 `restored`，版本号加一。
+
+`tcms proposals <id>` 和审核页的整理提议页照现在的索引把第 4 步算一遍（`tidy_preview`，不排队、不拉远端），打开时就标出哪几步会跳过；真正批准时以排进队以后、带到 HEAD 的那一刻为准。
+
 **人在审核页改单条**（`crates/tcms-write/src/edit_item.rs`）：和批准排同一个队（同一把进程锁和 advisory lock），索引带到 HEAD，条目要还是生效的、版本号要和打开页面时一样，然后像批准“修改”一样只替换那一条的文字（元数据里没改的字段原样保留，比如 `owner`），提交，增量索引，记审计 `item.edit`。提交信息：
 
 ```text
@@ -157,7 +189,7 @@ Uploaded-by: 王审核（tok_01JDX4...）
 
 **人直接改**：在服务器上改、或者推到远端。推到远端的，服务定时、或者收到远端的推送通知（webhook）时拉下来（下面“远端”），新标题补上 id，重建改动部分的索引；在服务器上直接改的，提交以后运行 `tcms reindex` 或重启服务。本地文件监听（notify）还没做。
 
-**只有一个写入方**：一个 schema 同一时间只处理一条提议（上面第 1 步），所以命令行和服务同时批准也不会丢提交（测试里 4 个进程、每个进程同时批准 3 条，12 个提交都在 HEAD 的历史上；去掉锁时测试会失败）。提交前先拉远端；git 合并不了时，这条提议还是待审核，等人合并，不强推。
+**只有一个写入方**：一个 schema 同一时间只处理一条提议（上面第 1 步），所以命令行和服务同时批准也不会丢提交（测试里 4 个进程、每个进程同时批准 3 条，12 个提交都在 HEAD 的历史上；去掉锁时测试会失败；整理提议和 5 条新建分在 3 个进程里同时批准，6 个提交也都在，`crates/tcms-write/tests/tidy.rs`）。提交前先拉远端；git 合并不了时，这条提议还是待审核，等人合并，不强推。
 
 **远端**（`crates/tcms-git/src/remote.rs`、`crates/tcms-write/src/sync.rs`，规则见 `spec.md` 6.5）：
 
@@ -206,7 +238,7 @@ Uploaded-by: 王审核（tok_01JDX4...）
   | --- | --- |
   | `items` | 条目索引：id、范围、类型、地位、标题、正文、属性、状态、版本号、所在文件、最后的提交 |
   | `item_versions` | 版本号对应的提交和内容哈希 |
-  | `proposals` | 提议 id（`prop_` 加 ULID）、动作、目标条目和当时的版本号、范围、类型、标题、正文、标签、复核日期、理由、证据、找到的矛盾（JSON）、内容哈希（`open` 的唯一）、抹了几处、提议的令牌和名字和岗位、状态（`open`、`accepted`、`rejected`）、提的时间、处理的时间和人和备注、写成的条目和提交 |
+  | `proposals` | 提议 id（`prop_` 加 ULID）、动作、目标条目和当时的版本号、范围、类型、标题、正文、标签、复核日期、理由、证据、找到的矛盾（JSON）、内容哈希（`open` 的唯一）、抹了几处、提议的令牌和名字和岗位、状态（`open`、`accepted`、`rejected`）、提的时间、处理的时间和人和备注、写成的条目和提交；整理提议（`action` 是 `tidy`）的步骤在 `ops`（JSON，别的动作是空的，约束保证，2026-12-08，迁移 `0012_tidy.sql`） |
   | `changes` | 全局递增序号、条目 id、范围、版本号、提交、时间 |
   | `tokens` | 令牌 id（`tok_` 加 ULID）、种类（`agent` 或 `reviewer`）、名字、令牌的 SHA-256、岗位（只有 `agent` 有，约束保证）、团队、能声明的项目（`*` 是任何项目）、发的时间、过期时间、吊销时间。两种令牌互不通用：核对 MCP 的令牌只认 `agent`，审核页只认 `reviewer` |
   | `item_uses` | 条目被 agent 用了几次：条目 id、日期（UTC）、岗位、次数，一天一个岗位一行（2026-11-24，迁移 `0006_item_uses.sql`）。找用得多的晋升候选用（第 3 节），只留 90 天 |
@@ -294,9 +326,10 @@ Uploaded-by: 王审核（tok_01JDX4...）
 | 命令行 | clap 4 | MIT 或 Apache-2.0 |
 | 内存分配器 | tikv-jemallocator 0.7（带着 jemalloc 5.3 的源码，构建时用 C 编译器和 make 编；开后台线程；MSVC 上不用，用系统自带的） | MIT 或 Apache-2.0；jemalloc 本身是 BSD-2-Clause |
 | 测试审核页的接口（只在测试里） | tower 0.5（util）、http-body-util 0.1 | MIT |
+| 评测调模型（`crates/tcms-evals`，不进服务端，`evals/README.md`） | reqwest 0.13（不开默认特性，只开 json；连 https 时开 tcms-evals 的 `tls` 特性，加上 rustls-no-provider，TLS 用 rustls 0.23 加 ring，和 sqlx 同一套，不用 aws-lc-rs） | MIT 或 Apache-2.0 |
 | 编辑器的前端（`web/editor`，不是 Rust 依赖，`docs/editor.md` 第 8 节） | prosemirror-model 1.25、prosemirror-state 1.4、prosemirror-view 1.42、prosemirror-commands 1.7、prosemirror-history 1.5、prosemirror-keymap 1.2、prosemirror-inputrules 1.6、prosemirror-schema-list 1.6、prosemirror-tables 1.8、prosemirror-markdown 1.14、markdown-it 15（带进来 prosemirror-transform、rope-sequence、w3c-keyname、entities、linkify-it、mdurl、uc.micro、punycode.js、orderedmap、argparse）；开发用 esbuild 0.28、typescript 7、@types/node。打进网页的依赖和许可声明写在 `crates/tcms-review/assets/editor/LICENSES.txt` | MIT；entities 是 BSD-2-Clause；argparse 是 PSF-2.0，只给 markdown-it 的命令行用，不打进网页；esbuild 是 MIT；typescript 是 Apache-2.0 |
 
-第 2 步之后 `Cargo.lock` 里 383 个 crate（tantivy 带进来 74 个），第 3 步之后 430 个（rmcp、axum 和它们的依赖，加上测试用的 MCP 客户端带进来的 reqwest），第 4 步之后 432 个（多了 similar 和 tcms-write；regex 之前就在），第 5 步之后 436 个（axum 的 json、query 特性带进来 serde_path_to_error、serde_urlencoded、ryu，加上 tcms-review；tower、http-body-util 之前就在），换成 jemalloc 以后 438 个（多了 tikv-jemallocator、tikv-jemalloc-sys；cc、libc 之前就在），和 AFFiNE 同步第一步 A1 以后 443 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，加上 tcms-affine），把 A1 搬进 affine-doc 以后 444 个（只多了 affine-doc 自己），A2 以后 454 个（多了 tokio-tungstenite、tungstenite 和它带进来的 sha1、digest、block-buffer、crypto-common、cpufeatures（0.2）、data-encoding，tokio-rustls，加上 tcms-affine-client，后来改名 affine-sync-client，个数不变），K2 的导出包以后 461 个（多了 zip 和它带进来的 flate2、typed-path、constant_time_eq、nix、cfg_aliases、zeroize_derive），A3a、A3b 没有新的依赖，还是 461 个（A3b 给 tcms-affine 加了 tokio，之前就在），K4 的本地存储以后 468 个（多了 rusqlite、hashlink、fallible-iterator、fallible-streaming-iterator、sqlite-wasm-rs、rsqlite-vfs，加上 affine-store；libsqlite3-sys 之前就在），A4a 没有新的依赖（让 tcms-review 用上 tcms-affine），2026-11-28 删掉 AFFiNE 相关的以后回到 438 个，编辑器 E5 多人同时写以后 450 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，axum 的 ws 特性带进来的 tokio-tungstenite、tungstenite、sha1、digest、block-buffer、crypto-common、data-encoding，都是 MIT 或 MIT / Apache-2.0），都可以按 MIT、Apache-2.0、BSD、ISC、Zlib、Unicode 这类宽松许可用。有几个是多选一、选项里带别的许可：htmlescape（Apache-2.0 / MIT / MPL-2.0）、constant_time_eq（CC0-1.0 / MIT-0 / Apache-2.0）、ryu（Apache-2.0 / BSL-1.0）、r-efi（两个版本，MIT / Apache-2.0 / LGPL-2.1），都按 MIT 或 Apache-2.0 用（ryu 按 Apache-2.0）；matchit（axum 的路由）是 MIT 加 BSD-3-Clause，两个都是宽松许可；webpki-roots 是 CDLA-Permissive-2.0（证书数据的宽松许可，第 1 步就有）。
+第 2 步之后 `Cargo.lock` 里 383 个 crate（tantivy 带进来 74 个），第 3 步之后 430 个（rmcp、axum 和它们的依赖，加上测试用的 MCP 客户端带进来的 reqwest），第 4 步之后 432 个（多了 similar 和 tcms-write；regex 之前就在），第 5 步之后 436 个（axum 的 json、query 特性带进来 serde_path_to_error、serde_urlencoded、ryu，加上 tcms-review；tower、http-body-util 之前就在），换成 jemalloc 以后 438 个（多了 tikv-jemallocator、tikv-jemalloc-sys；cc、libc 之前就在），和 AFFiNE 同步第一步 A1 以后 443 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，加上 tcms-affine），把 A1 搬进 affine-doc 以后 444 个（只多了 affine-doc 自己），A2 以后 454 个（多了 tokio-tungstenite、tungstenite 和它带进来的 sha1、digest、block-buffer、crypto-common、cpufeatures（0.2）、data-encoding，tokio-rustls，加上 tcms-affine-client，后来改名 affine-sync-client，个数不变），K2 的导出包以后 461 个（多了 zip 和它带进来的 flate2、typed-path、constant_time_eq、nix、cfg_aliases、zeroize_derive），A3a、A3b 没有新的依赖，还是 461 个（A3b 给 tcms-affine 加了 tokio，之前就在），K4 的本地存储以后 468 个（多了 rusqlite、hashlink、fallible-iterator、fallible-streaming-iterator、sqlite-wasm-rs、rsqlite-vfs，加上 affine-store；libsqlite3-sys 之前就在），A4a 没有新的依赖（让 tcms-review 用上 tcms-affine），2026-11-28 删掉 AFFiNE 相关的以后回到 438 个，编辑器 E5 多人同时写以后 450 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，axum 的 ws 特性带进来的 tokio-tungstenite、tungstenite、sha1、digest、block-buffer、crypto-common、data-encoding，都是 MIT 或 MIT / Apache-2.0），C8 评测（`crates/tcms-evals`）以后 470 个（它的 `tls` 特性给 reqwest 开 TLS，带进来 hyper-rustls、tokio-rustls、rustls-platform-verifier、rustls-platform-verifier-android、rustls-native-certs、openssl-probe、webpki-root-certs，和只在别的平台上编的 jni、jni-macros、jni-sys、jni-sys-macros、combine、simd_cesu8、rustc_version、semver、security-framework、security-framework-sys、core-foundation、schannel，加上 tcms-evals；都是 MIT、MIT / Apache-2.0 或 Apache-2.0 / ISC / MIT，webpki-root-certs 是 CDLA-Permissive-2.0；rustls、ring、webpki-roots 之前就在），都可以按 MIT、Apache-2.0、BSD、ISC、Zlib、Unicode 这类宽松许可用。有几个是多选一、选项里带别的许可：htmlescape（Apache-2.0 / MIT / MPL-2.0）、constant_time_eq（CC0-1.0 / MIT-0 / Apache-2.0）、ryu（Apache-2.0 / BSL-1.0）、r-efi（两个版本，MIT / Apache-2.0 / LGPL-2.1），都按 MIT 或 Apache-2.0 用（ryu 按 Apache-2.0）；matchit（axum 的路由）是 MIT 加 BSD-3-Clause，两个都是宽松许可；webpki-roots 是 CDLA-Permissive-2.0（证书数据的宽松许可，第 1 步就有）。
 
 ## 10. 基准
 
@@ -317,10 +350,12 @@ Uploaded-by: 王审核（tok_01JDX4...）
 | `context_get` 经过 stdio 一次往返（`tcms serve --stdio` 子进程，含核对令牌） | p95 < 30 毫秒 | 中位数 8.0 毫秒，p95 10.0 毫秒 |
 | `context_search` 经过 stdio 一次往返 | p95 < 15 毫秒 | 中位数 0.9 毫秒，p95 1.6 毫秒 |
 | `context_read` 经过 stdio 一次往返（带令牌范围的只读事务里查 PostgreSQL） | p95 < 15 毫秒 | 普通账号（行级安全起作用）中位数 0.7 毫秒，p95 0.9 毫秒；超级用户中位数 0.9 毫秒，p95 1.1 毫秒（2026-11-24） |
+| `context_read` 分段读一次往返（`max_chars` 50，从正文前 50 字里的某处读起；`ade-context.md` C2） | p95 < 15 毫秒 | 超级用户中位数 0.75 到 0.96 毫秒，p95 0.91 到 1.28 毫秒；同一次整条读中位数 0.84 到 0.90 毫秒，p95 1.5 到 2.5 毫秒（2026-12-08，跑了两次，同时有几个 agent 在这台机器上编译、跑基准，偏慢） |
 | `context_changes` 经过 stdio 一次往返（同上，从随机序号往后，默认最多 200 条） | p95 < 15 毫秒 | 普通账号中位数 2.1 毫秒，p95 2.5 毫秒；超级用户中位数 2.0 毫秒，p95 2.5 毫秒（2026-11-24） |
 | 核对一次令牌（查 PostgreSQL） | p95 < 5 毫秒 | 中位数 0.13 毫秒，p95 0.17 毫秒 |
 | `context_propose` 经过 stdio 一次往返（检查、找矛盾、写进 PostgreSQL） | p95 < 15 毫秒 | 中位数 1.4 毫秒，p95 2.1 毫秒 |
 | 批准一条（排队、索引带到 HEAD、改文件、提交、增量索引；1 万条） | p95 < 250 毫秒 | 中位数 30 毫秒，p95 35 毫秒 |
+| 批准一条整理提议（10 步：5 组两两合并、5 条归档，散在十来个文件里，一个提交；排队、索引带到 HEAD、一次查出所有条目、逐步查版本号、改文件、提交、增量索引；1 万条） | p95 < 250 毫秒（和批准一条一样） | 中位数 52.7 毫秒，p95 58.4 毫秒（2026-12-08，四个 agent 同时编译、跑测试的机器上，同一次批准一条中位数 52.9 毫秒、p95 54.7 毫秒） |
 | 传一个附件（100 KB 的图，排队、提交、索引跟上；1 万条，编辑器用） | 不设 | 中位数 44 毫秒，p95 51 毫秒（2026-11-29，同一次批准一条 41、47 毫秒） |
 | 取一个附件（打开仓库、找 HEAD、顺着路径读出来，审核页 `GET /api/assets/…` 做的事） | 不设 | 中位数 0.17 毫秒，p95 0.25 毫秒（2026-11-29） |
 | 服务启动（取条目、建索引、握手） | 不设 | 约 0.3 秒 |
@@ -329,7 +364,7 @@ Uploaded-by: 王审核（tok_01JDX4...）
 | 换过 5 次索引以后的物理内存（1 万条，刚换完） | < 160 MB | 约 97 到 106 MB（同上；原来用 glibc 时约 73 到 96 MB，改成专门线程之前约 220 MB，还在涨） |
 | 空闲时内存（1 万条，换过 5 次索引以后不发请求，等 20 秒以上、稳下来） | < 50 MB | 约 40 到 41 MB（原来用 glibc 时约 86 MB，等多久都不降）；1000 条约 27 MB（glibc 约 43 MB） |
 
-`tcms bench index [--items N] [--check]` 量索引这几项，`tcms bench read [--items N] [--requests N] [--budget N] [--check]` 量读的这几项（含找一次晋升候选），`tcms bench serve [--items N] [--requests N] [--budget N] [--check]` 起一个真的 `tcms serve --stdio` 子进程、用 MCP 客户端量服务这几项（提议量完一条马上拒掉，免得撞上每个令牌 20 条的上限；最后留 10 条量批准），CI 里都带 `--check` 跑。`bench read` 造的条目内容有变化（1500 个中文两字词和 40 个英文词，常见词出现得多，每条 30 到 160 个词，约千分之三是规则、千分之二标了常驻），随机数种子固定。
+`tcms bench index [--items N] [--check]` 量索引这几项，`tcms bench read [--items N] [--requests N] [--budget N] [--check]` 量读的这几项（含找一次晋升候选），`tcms bench serve [--items N] [--requests N] [--budget N] [--check]` 起一个真的 `tcms serve --stdio` 子进程、用 MCP 客户端量服务这几项（提议量完一条马上拒掉，免得撞上每个令牌 20 条的上限；最后留 10 条量批准；再从全公司的记忆里每次挑新的 15 条做成 10 步的整理提议，量 10 次批准），CI 里都带 `--check` 跑。`bench read` 造的条目内容有变化（1500 个中文两字词和 40 个英文词，常见词出现得多，每条 30 到 160 个词，约千分之三是规则、千分之二标了常驻），随机数种子固定。
 
 加行级安全时（2026-11-24）用普通账号和超级用户各跑了一遍 `bench index`、`bench read`、`bench serve`，别的几项差别都在每次跑的波动以内（比如从头重建 1 万条 266 和 299 毫秒、取出 1 万条 75 和 69 毫秒）。CI 里的账号是超级用户，量不到行级安全的开销。
 

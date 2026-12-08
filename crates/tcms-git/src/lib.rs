@@ -143,6 +143,29 @@ impl ContextRepo {
         Ok(self.repo.find_blob(id)?.data.clone())
     }
 
+    /// 从 `from` 往回找提交信息里有 `needle` 的提交，最多看 `limit` 个（新的在前）。
+    /// 批准做到一半断了再批准时用：按提交信息里的 `Proposal: <id>` 认出已经做过的那个提交。
+    pub fn find_message(
+        &self,
+        from: ObjectId,
+        needle: &str,
+        limit: usize,
+    ) -> Result<Option<ObjectId>> {
+        let walk = self.repo.rev_walk([from]).all()?;
+        for info in walk.take(limit) {
+            let id = info?.id;
+            let commit = self
+                .repo
+                .find_commit(id)
+                .map_err(|_| Error::MissingCommit(id))?;
+            let message = commit.message_raw()?;
+            if message.contains_str(needle) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
     /// 从 `from` 到 `to` 变了哪些文件。`from` 为空表示从空仓库算起。
     pub fn changes(&self, from: Option<ObjectId>, to: ObjectId) -> Result<Vec<Change>> {
         let old = match from {

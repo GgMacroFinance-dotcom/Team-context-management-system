@@ -1364,6 +1364,205 @@ async fn promotion_candidates_page() {
     f.store.drop_schema().await.unwrap();
 }
 
+/// 可以整理的（`docs/spec.md` 第 5 节“整理”）：同一范围里相近的记忆一组一块；挑好留哪条做成整理提议，组标成在等审核；
+/// 提议页列出每一步，被人改过的那步标成会跳过；可以去掉几步再批准，回答里带摘要。
+#[tokio::test]
+async fn tidy_page_and_proposal() {
+    let Some(f) = fixture().await else { return };
+    let v = get(&f, "/api/tidy").await;
+    assert_eq!((&v["total"], &v["scopes"]), (&json!(0), &json!([])), "{v}");
+
+    // 宏观岗位的 6 条记忆：两组说的是同一件事，一次最多归档 2 条。
+    let mem = |n: usize| format!("ctx_01JDX4M6Q8M{n:015}");
+    let titles = [
+        "海关进出口数据在哪下载",
+        "海关进出口数据的下载地址",
+        "会议纪要发到群里",
+        "会议纪要要发到群里",
+        "王经理喜欢先看结论",
+        "打印机在三楼东侧",
+    ];
+    let text: String = titles
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            format!(
+                "## {t}\n<!-- ctx id={} kind=memory -->\n第 {} 条。\n\n",
+                mem(i + 1),
+                i + 1
+            )
+        })
+        .collect();
+    f.repo
+        .commit(
+            &[put("role-macro/记忆.md", &text)],
+            "记忆",
+            &Author::default(),
+        )
+        .unwrap();
+    tcms_index::reindex(&f.repo, &f.store, false).await.unwrap();
+    assert!(f.live.refresh().await.unwrap().is_some());
+
+    let v = get(&f, "/api/tidy").await;
+    assert_eq!(v["total"], 2, "{v}");
+    let s = &v["scopes"][0];
+    assert_eq!(
+        (&s["scope"], &s["memories"], &s["max_archive"]),
+        (&json!("role:macro"), &json!(6), &json!(2))
+    );
+    let ids = |g: &Value| -> Vec<String> {
+        g["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| it["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids(&s["groups"][0]), [mem(1), mem(2)]);
+    assert_eq!(ids(&s["groups"][1]), [mem(3), mem(4)]);
+    assert_eq!(s["groups"][0]["keep"], mem(1).as_str());
+    assert!(s["groups"][0]["pending"].is_null());
+    assert_eq!(s["groups"][0]["items"][1]["title"], titles[1]);
+    // agent 的令牌看不了，也提不了。
+    let r = send(&f.app, "GET", "/api/tidy", Some(&f.agent_secret), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // 人写的条目挡下；版本号和现在的不一样挡下。
+    let r = post(
+        &f,
+        "/api/tidy",
+        json!({"reason": "x", "steps": [{"op": "archive", "id": MACRO, "reason": "stale"}]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(
+        r.json()["error"].as_str().unwrap().contains("只能整理记忆"),
+        "{}",
+        r.json()
+    );
+    let r = post(
+        &f,
+        "/api/tidy",
+        json!({"reason": "x", "steps": [{"op": "archive", "id": mem(5), "revision": 9, "reason": "stale"}]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+
+    // 两组都合并：第一组留第 2 条。
+    let merge = |keep: usize, other: usize| json!({"op": "merge", "keep": {"id": mem(keep), "revision": 1}, "merge": [{"id": mem(other), "revision": 1}]});
+    let r = post(
+        &f,
+        "/api/tidy",
+        json!({"scope": "role:macro", "reason": "说的是同一件事", "steps": [merge(2, 1), merge(3, 4)]}),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let p = r.json();
+    let id = p["proposal_id"].as_str().unwrap().to_owned();
+    assert_eq!(p["title"], "整理 role:macro 的记忆：合并 2 组");
+    assert_eq!(
+        (&p["archives"], &p["duplicate"]),
+        (&json!(2), &json!(false))
+    );
+    let v = get(&f, "/api/tidy").await;
+    assert_eq!(v["scopes"][0]["groups"][0]["pending"], id.as_str(), "{v}");
+    assert_eq!(v["scopes"][0]["groups"][1]["pending"], id.as_str(), "{v}");
+    let list = get(&f, "/api/proposals").await;
+    let row = list["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&row["action"], &row["proposer_role"]),
+        (&json!("tidy"), &json!(""))
+    );
+
+    // 提议页：每一步。人改了第 4 条以后，第 2 步标成会跳过。
+    let v = get(&f, &format!("/api/proposals/{id}")).await;
+    let steps = v["tidy"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert!(
+        steps
+            .iter()
+            .all(|s| s["done"] == true && s["reason"].is_null())
+    );
+    assert_eq!(steps[0]["op"]["keep"]["id"], mem(2).as_str());
+    assert_eq!(v["diff"], json!([]));
+    let r = post(
+        &f,
+        &format!("/api/items/{}/edit", mem(4)),
+        json!({"base_revision": 1, "body": "人改过。"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let v = get(&f, &format!("/api/proposals/{id}")).await;
+    let step = &v["tidy"]["steps"][1];
+    assert_eq!(step["done"], false, "{v}");
+    assert!(
+        step["reason"].as_str().unwrap().contains("现在是第 2 版"),
+        "{step}"
+    );
+
+    // 去掉不存在的一步：挡下。接受：第 1 步做了，第 2 步跳过。
+    let r = post(
+        &f,
+        &format!("/api/proposals/{id}/accept"),
+        json!({"skip": [5]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = post(&f, &format!("/api/proposals/{id}/accept"), json!({})).await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let a = r.json();
+    assert_eq!(
+        (
+            &a["tidy"]["merged"],
+            &a["tidy"]["merged_items"],
+            &a["tidy"]["skipped"]
+        ),
+        (&json!(1), &json!(1), &json!(1))
+    );
+    let summary = a["tidy_summary"].as_str().unwrap();
+    assert!(
+        summary.starts_with("合并了 1 组（并掉 1 条）；跳过 1 步：第 2 步（"),
+        "{summary}"
+    );
+    assert_eq!(a["proposal"]["status"], "accepted");
+    let status = |n: usize| {
+        let store = f.store.clone();
+        let id = mem(n);
+        async move { store.get_item(&id).await.unwrap().unwrap().status }
+    };
+    assert_eq!(status(1).await, "archived");
+    assert_eq!(status(2).await, "active");
+    assert_eq!(status(3).await, "active");
+    assert_eq!(status(4).await, "active");
+    let msg = git(&f.path, &["log", "-1", "--format=%B"]);
+    assert!(
+        msg.contains(&format!("Proposal: {id}\n")) && msg.contains("Accepted-by: 王审核"),
+        "{msg}"
+    );
+    // 处理过的：只列步骤。
+    let v = get(&f, &format!("/api/proposals/{id}")).await;
+    assert_eq!(v["proposal"]["status"], "accepted");
+    assert_eq!(v["tidy"]["steps"].as_array().unwrap().len(), 2);
+
+    f.store.drop_schema().await.unwrap();
+}
+
 /// 网址里的路径：每段照 `encodeURIComponent` 编码（网页就是这么发的）。
 fn url_path(path: &str) -> String {
     path.split('/')

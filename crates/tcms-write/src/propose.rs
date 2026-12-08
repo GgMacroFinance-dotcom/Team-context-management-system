@@ -129,8 +129,18 @@ pub async fn propose(
     args: ProposeArgs,
 ) -> Result<Proposal, ProposeError> {
     let action: Action = match args.action.parse() {
+        Ok(Action::Tidy) => {
+            return invalid(
+                "整理（tidy）现在只能人在审核页或命令行发起，agent 提不了；要归档一条用 archive",
+            );
+        }
         Ok(a) => a,
-        Err(e) => return invalid(e),
+        Err(_) => {
+            return invalid(format!(
+                "不认识的 action {}，可选：create、update、supersede、archive",
+                args.action
+            ));
+        }
     };
     let reason = args.reason.trim().to_owned();
     if reason.is_empty() {
@@ -356,8 +366,24 @@ pub async fn propose(
         conflicts: serde_json::to_value(&conflicts).unwrap_or_default(),
         content_hash: hash,
         redacted: redacted as i32,
+        ops: None,
     };
     save(store, who, &new).await
+}
+
+/// 存一条提议。返回存下的（同样的内容还没处理时是原来那条）和是不是重复的。
+pub(crate) async fn save_row(
+    store: &Store,
+    who: &Identity,
+    new: &NewProposal,
+) -> Result<(ProposalRow, bool), ProposeError> {
+    match store.create_proposal(who, new, MAX_OPEN_PER_AGENT).await? {
+        Proposed::New(r) => Ok((r, false)),
+        Proposed::Duplicate(r) => Ok((r, true)),
+        Proposed::TooMany { open } => invalid(format!(
+            "你还有 {open} 条提议没处理，最多 {MAX_OPEN_PER_AGENT} 条；等人处理了再提"
+        )),
+    }
 }
 
 /// 存一条提议（同样的内容还没处理时返回原来那条），换成回给提议人的结果。
@@ -366,15 +392,7 @@ pub(crate) async fn save(
     who: &Identity,
     new: &NewProposal,
 ) -> Result<Proposal, ProposeError> {
-    let (row, duplicate) = match store.create_proposal(who, new, MAX_OPEN_PER_AGENT).await? {
-        Proposed::New(r) => (r, false),
-        Proposed::Duplicate(r) => (r, true),
-        Proposed::TooMany { open } => {
-            return invalid(format!(
-                "你还有 {open} 条提议没处理，最多 {MAX_OPEN_PER_AGENT} 条；等人处理了再提"
-            ));
-        }
-    };
+    let (row, duplicate) = save_row(store, who, new).await?;
     let conflicts: Vec<Conflict> =
         serde_json::from_value(row.conflicts.clone()).unwrap_or_default();
     let note = if duplicate {
@@ -419,6 +437,11 @@ pub(crate) struct ContentKey<'a> {
 }
 
 pub(crate) fn content_hash(k: &ContentKey<'_>) -> String {
+    hash_of(k)
+}
+
+/// 内容的 SHA-256（JSON 序列化以后算），十六进制。
+pub(crate) fn hash_of(k: &impl Serialize) -> String {
     let json = serde_json::to_vec(k).expect("序列化内存里的结构不会失败");
     Sha256::digest(&json)
         .iter()
