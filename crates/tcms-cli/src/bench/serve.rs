@@ -4,6 +4,7 @@
 //! - 启动：取条目、建检索索引、握手；
 //! - `context_get`、`context_search` 经过 stdio 的一次往返（含每次调用核对令牌）；
 //! - `context_read`、`context_changes` 经过 stdio 的一次往返（在带令牌范围的只读事务里查 PostgreSQL，行级安全按范围放行）；
+//!   `context_read` 整条读和分段读（`max_chars`、`offset`）各量一次，门槛一样；
 //! - 令牌核对本身（查一次 PostgreSQL）；
 //! - 加一个文件、`tcms reindex` 以后，服务多久能搜到新内容（收到通知后整份重建）；
 //! - 子进程处理过请求以后的物理内存，换过 1 次和 5 次索引以后的（看重建会不会让内存越涨越多），
@@ -88,7 +89,7 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     let m = result?;
 
     println!(
-        "服务的基准：{items} 条、{files} 个文件，tcms serve --stdio 子进程，context_get（预算 {budget} token）、context_search、context_read、context_changes、令牌核对、context_propose 各 {requests} 次，批准、批准整理提议（{TIDY_STEPS} 步）、整页保存、传附件各 {ACCEPTS} 次，取附件 {requests} 次"
+        "服务的基准：{items} 条、{files} 个文件，tcms serve --stdio 子进程，context_get（预算 {budget} token）、context_search、context_read（整条、分段）、context_changes、令牌核对、context_propose 各 {requests} 次，批准、批准整理提议（{TIDY_STEPS} 步）、整页保存、传附件各 {ACCEPTS} 次，取附件 {requests} 次"
     );
     println!(
         "  启动（取条目、建索引、握手）        {:>8.1} 毫秒",
@@ -105,6 +106,7 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     row("context_get 往返  ", &m.get, GET_P95_LIMIT);
     row("context_search 往返", &m.search, SEARCH_P95_LIMIT);
     row("context_read 往返 ", &m.read, READ_P95_LIMIT);
+    row("context_read 分段读", &m.read_part, READ_P95_LIMIT);
     row("context_changes 往返", &m.changes, CHANGES_P95_LIMIT);
     row("核对令牌          ", &m.identify, IDENTIFY_P95_LIMIT);
     row("context_propose 往返", &m.propose, PROPOSE_P95_LIMIT);
@@ -161,6 +163,7 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
         (m.get.p95 > GET_P95_LIMIT, "context_get 往返"),
         (m.search.p95 > SEARCH_P95_LIMIT, "context_search 往返"),
         (m.read.p95 > READ_P95_LIMIT, "context_read 往返"),
+        (m.read_part.p95 > READ_P95_LIMIT, "context_read 分段读往返"),
         (m.changes.p95 > CHANGES_P95_LIMIT, "context_changes 往返"),
         (m.identify.p95 > IDENTIFY_P95_LIMIT, "核对令牌"),
         (m.propose.p95 > PROPOSE_P95_LIMIT, "context_propose 往返"),
@@ -263,6 +266,7 @@ struct Measured {
     get: Percentiles,
     search: Percentiles,
     read: Percentiles,
+    read_part: Percentiles,
     changes: Percentiles,
     identify: Percentiles,
     propose: Percentiles,
@@ -457,6 +461,26 @@ async fn measure(
         read.push(t.elapsed());
         ensure!(v["id"] == id.as_str(), "context_read 的结果不对");
     }
+    // 分段读（docs/ade-context.md 4.4）：从正文前 50 个字里的某处读 50 个字。条目和位置按次序轮着取，
+    // 不用随机数，后面几项用到的随机数和以前一样。
+    let mut read_part = Vec::with_capacity(requests);
+    for i in 0..requests {
+        let id = &visible[i.wrapping_mul(7919) % visible.len()];
+        let t = Instant::now();
+        let v = call(
+            &client,
+            "context_read",
+            json!({"id": id, "offset": i % 50, "max_chars": 50}),
+        )
+        .await?;
+        read_part.push(t.elapsed());
+        ensure!(
+            v["id"] == id.as_str()
+                && v["total_chars"].is_u64()
+                && v["body"].as_str().is_some_and(|b| b.chars().count() <= 50),
+            "context_read 分段读的结果不对"
+        );
+    }
     let mut changes = Vec::with_capacity(requests);
     for _ in 0..requests {
         // 从任意一个序号往后问，默认最多 200 条。
@@ -640,6 +664,7 @@ async fn measure(
         get: percentiles(get),
         search: percentiles(search),
         read: percentiles(read),
+        read_part: percentiles(read_part),
         changes: percentiles(changes),
         identify: percentiles(identify),
         propose: percentiles(propose),
