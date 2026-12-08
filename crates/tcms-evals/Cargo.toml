@@ -1,0 +1,44 @@
+[package]
+name = "tcms-evals"
+description = "给模型看的文字（包头、INSTRUCTIONS、工具描述）的评测：起真实的 tcms serve --stdio，接 OpenAI 兼容的模型跑用例、判分"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tcms-evals"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+# 连 https 的模型接口要开：reqwest 的 rustls，加密用 ring（sqlx 已经在用的那一套），不用 aws-lc-rs（要另编 C 库、
+# 多一个 OpenSSL 许可证）。默认不开：整个工作区一起编（cargo test、cargo clippy）时 reqwest 的特性会合并，
+# 开了 rustls-no-provider，别的包里没先装加密实现的 reqwest 客户端会 panic（tcms-mcp 用 MCP 的 HTTP 客户端测的时候）。
+# 跑真实模型时：cargo build --release -p tcms-cli -p tcms-evals --features tcms-evals/tls（evals/README.md）。
+tls = ["reqwest/rustls-no-provider", "dep:rustls"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hex.workspace = true
+regex.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
+rustls = { workspace = true, features = ["ring", "std", "tls12"], optional = true }
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+sha2.workspace = true
+tcms-core.workspace = true
+tcms-git.workspace = true
+tcms-index.workspace = true
+tcms-store.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tcms-pack.workspace = true
+tcms-search.workspace = true

@@ -19,6 +19,7 @@ tcms-pack = { path = "crates/tcms-pack" }
 tcms-mcp = { path = "crates/tcms-mcp" }
 tcms-write = { path = "crates/tcms-write" }
 tcms-review = { path = "crates/tcms-review" }
+tcms-evals = { path = "crates/tcms-evals" }
 
 anyhow = "1"
 thiserror = "2"
@@ -36,6 +37,9 @@ gix = { version = "0.90", default-features = false }
 sqlx = { version = "0.9", default-features = false }
 tantivy = { version = "0.27", default-features = false }
 rmcp = { version = "3.11", default-features = false }
+# 评测（crates/tcms-evals）调模型用。TLS 是它的 tls 特性，只用 rustls 加 ring（sqlx 已经在用），不用 aws-lc-rs。
+reqwest = { version = "0.13", default-features = false }
+rustls = { version = "0.23", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query", "ws"] }
 http = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync", "io-std", "io-util", "process"] }
