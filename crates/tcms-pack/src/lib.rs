@@ -4,13 +4,16 @@
 //!   再按 id 排。不看任务和预算，同一岗位、同一项目每次逐字节相同，提示词缓存能命中。项目排在最后，
 //!   换项目时前面那段不变。
 //! - **按任务挑**：剩下的条目按和任务描述的 BM25 分数排，同分按地位、更新时间、id 排；命中的条目装进
-//!   预算的九成，装不下的和没命中的进目录（只有标题和 id），目录也放不下的只报个数。
+//!   预算的九成，装不下的和没命中的进目录（标题和 id；命中的先带一句从正文取的摘要，见 [`summary()`]），
+//!   目录也放不下的只报个数。
 //! - 同一份条目、同一个请求（含“今天”的日期），输出逐字节相同。
 //! - 标题和正文里像起止标记的字（`[ctx_`、`[/ctx_`）前面加一个反斜杠，冒充不了一条的开始和结束
 //!   （[`escape_markers`]）。
 //! - 请求带了调用方手上的条目（`seen`）时，多算一段更新说明（[`Update`]，见 `update.rs`）。
 
 mod update;
+
+mod summary;
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -19,6 +22,7 @@ use serde::Serialize;
 use tcms_core::Kind;
 use tcms_search::{CorpusItem, Error, SearchIndex, Visibility, is_cjk};
 
+pub use summary::{SUMMARY_CHARS, summary};
 pub use update::{Changed, MAX_SEEN, Seen, Superseded, UPDATE_HEAD, Update, check_seen};
 
 /// 包头，放在固定前缀最前面。
@@ -34,7 +38,7 @@ pub const HEADER: &str = "# 团队上下文\n\n\
 const PREFIX_HEAD: &str = "\n## 常驻条目\n";
 const TASK_HEAD: &str = "## 和这次任务相关的条目\n";
 const TOC_HEAD: &str =
-    "## 其他条目\n\n没放进来的条目只列标题，需要时用 context_read 按 id 读全文。\n\n";
+    "## 其他条目\n\n没放进来的条目只列标题（有的带摘要），需要时用 context_read 按 id 读全文。\n\n";
 
 /// 一次编包的请求。身份已经换算成 [`Visibility`]（团队从 `teams.yaml` 查，以后由令牌决定）。
 #[derive(Debug, Clone)]
@@ -62,8 +66,10 @@ pub struct Pack {
     pub commit: Option<String>,
     /// 放进来的条目（全文），按出现的顺序。
     pub included: Vec<Included>,
-    /// 只列了标题的条目 id，按出现的顺序。
+    /// 目录里列出的条目 id（只列标题的和带了摘要的），按出现的顺序。
     pub listed: Vec<String>,
+    /// 目录里标题后面带了一句摘要的条目 id（都在 `listed` 里），按出现的顺序。
+    pub summarized: Vec<String>,
     /// 连标题都没列出的条数。
     pub omitted: usize,
     pub prefix_tokens: usize,
@@ -257,6 +263,7 @@ pub fn compile(index: &SearchIndex, req: &Request) -> Result<Pack, Error> {
 
     // 目录：装不下的命中条目在前，没命中的在后，都按上面的顺序。
     let mut listed = Vec::new();
+    let mut summarized = Vec::new();
     let mut omitted = 0;
     if !leftover.is_empty() {
         let sep = if task.is_empty() { "" } else { "\n" };
@@ -267,10 +274,27 @@ pub fn compile(index: &SearchIndex, req: &Request) -> Result<Pack, Error> {
             task.push_str(sep);
             task.push_str(TOC_HEAD);
             used += head;
+            // 命中的先试“标题加摘要”；有一条放不下，它和后面的都只列标题。
+            let mut summaries = true;
             for (n, &i) in leftover.iter().enumerate() {
+                let reserve = if n + 1 < leftover.len() { notice } else { 0 };
+                if summaries
+                    && score[i] > 0
+                    && let Some(s) = summary(&items[i].body)
+                {
+                    let line = summary::summary_line(&items[i], today, &s);
+                    let cost = estimate_tokens(&line);
+                    if used + cost + reserve <= remaining {
+                        task.push_str(&line);
+                        used += cost;
+                        listed.push(items[i].id.clone());
+                        summarized.push(items[i].id.clone());
+                        continue;
+                    }
+                    summaries = false;
+                }
                 let line = toc_line(&items[i], today);
                 let cost = estimate_tokens(&line);
-                let reserve = if n + 1 < leftover.len() { notice } else { 0 };
                 if used + cost + reserve > remaining {
                     break;
                 }
@@ -305,6 +329,7 @@ pub fn compile(index: &SearchIndex, req: &Request) -> Result<Pack, Error> {
         commit: corpus.commit.clone(),
         included,
         listed,
+        summarized,
         omitted,
         prefix_tokens,
         task_tokens,
