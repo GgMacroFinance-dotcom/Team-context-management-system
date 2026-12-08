@@ -46,3 +46,11 @@
 	path = reference/notion-mcp-server
 	url = https://github.com/makenotion/notion-mcp-server
 	shallow = true
+[submodule "reference/t3code"]
+	path = reference/t3code
+	url = https://github.com/pingdotgg/t3code
+	shallow = true
+[submodule "reference/orca"]
+	path = reference/orca
+	url = https://github.com/stablyai/orca
+	shallow = true
