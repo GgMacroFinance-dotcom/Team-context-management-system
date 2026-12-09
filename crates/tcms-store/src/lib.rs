@@ -39,7 +39,7 @@ pub use sqlx::postgres::PgListener;
 pub use collab::CollabRoom;
 pub use proposals::{
     Action, CommitLock, Decision, HeldFrom, HeldItem, NewProposal, ProposalRow, ProposalSeen,
-    Proposed,
+    ProposalState, Proposed,
 };
 pub use tokens::{
     ALL_PROJECTS, Identity, ItemRead, NewToken, Reviewer, TOKEN_PREFIX, TokenRow, VisibleChange,

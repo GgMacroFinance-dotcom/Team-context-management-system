@@ -147,7 +147,14 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 - `seen_next`：下次该传的 `seen`。没变的照旧，改了的换成新版本号，被取代的换成取代它的那条，没了的去掉，按 id 排。照着传，同一件事下一轮不再说；只列了 id、没给全文的也算说过了。
 - 另外返回 `full`（这次给了全文的条目 id）和 `tokens`（`text` 约多少 token）。给了全文的条目算用到一次（第 5 节“用得多的也建议”）。
 - 同样的条目、同样的请求和 `seen`，输出逐字节相同，和 `seen` 里的顺序无关。包本身（`prefix`、`task`、`included` 这些）和不带 `seen` 时一样。
-- 不做：“`cursor` 以后新进来的条目”（内存里的条目没有每条的变更序号；`context_search` 和下一个对话的新包能管）；“这个令牌的提议批了还是拒了”（要查提议表，`context_get` 就不再是不查库的了，见 `ade-context.md` C3b）。
+- 不做：“`cursor` 以后新进来的条目”（内存里的条目没有每条的变更序号；`context_search` 和下一个对话的新包能管）。
+- 提议批了还是拒了（2026-12-09，`ade-context.md` C3b）：agent 不知道自己提的提议后来怎么样了，会再提一遍。调用方带上手上还没看到结果的提议 id，服务说哪些处理过了。
+  - 请求带 `seen_proposals`：调用方自己提的、还没看到结果的提议 id（`context_propose` 返回的 `proposal_id`，或上一次的 `update.proposals_next`），最多 100 个，超了、不是提议 id（`prop_` 加 26 位）时报错。和 `seen` 一样由调用方拿着，服务不记。
+  - 只有带了它时 `context_get` 才查库：按主键查这几条，只查这个令牌自己提的。别的令牌提的（包括提重复时返回的别人那条）、不存在的当作不存在，从结果里去掉，回答一样，不说为什么。不带时和以前一样，不查库、可重现。
+  - 返回的 `update` 多两项：`proposals`，这几条里处理过的（批准、拒绝），按 id 排；`proposals_next`，还没处理的 id，按 id 排，下次传这个。处理过的只说这一次。没带 `seen`、只带了它时也给 `update`，条目那几项是空的（`seen_next` 也是空的、不作数，下次的 `seen` 照旧用 `included`）。
+  - `text` 里有处理过的时，在条目那一段（和它的全文）后面接一段：标题“你提的提议有结果了”和一句说明（批准的以写成的条目为准；拒绝的别原样再提，要再提先照备注改过；备注是审核的人写的原话，放在引号里），然后一条一行，按 id 排：批准了写成了哪条和它现在的版本号（看不到时不写版本号），要看用 `context_read` 读；归档的写哪条归档了；拒绝的写审核的人的备注，没写就说没写；批准时写了备注的也带上。不给全文，不占更新说明的预算。
+  - 一行里的提议标题和备注是 agent、人写的字：空白合成一个空格（一条只占一行），像标记的字照 4.2 第 5 条转义，备注最多留 300 字（截断了加“…”，完整的在 `proposals[].note` 里）。
+  - 同样的条目、同样的请求和提议状态，输出逐字节相同，和 `seen_proposals` 里的顺序、重复无关。
 
 ## 5. 写：提议和晋升
 
@@ -199,7 +206,7 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
-| `context_get` | `role`, `team?`, `project?`, `task`, `budget_tokens`, `seen?` | 上下文包（第 4 节）和 `cursor`；带了 `seen` 时多一个 `update`（更新说明，4.4） |
+| `context_get` | `role`, `team?`, `project?`, `task`, `budget_tokens`, `seen?`, `seen_proposals?` | 上下文包（第 4 节）和 `cursor`；带了 `seen` 或 `seen_proposals` 时多一个 `update`（更新说明，4.4） |
 | `context_search` | `query`, `kind?`, `limit?` | 命中的条目：id、标题、范围、摘录 |
 | `context_read` | `id`, `revision?`, `max_chars?`, `offset?` | 一条的全文（或一段）和元数据，`total_chars`、`next_offset` |
 | `context_changes` | `since_cursor` | 从那以后在可见范围里新增、修改、取代、归档的条目，和新的 `cursor` |
@@ -219,6 +226,11 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
   - 参数：数组，一项 `{"id": ..., "revision": ...}`，多出来的字段不看（上一次的 `included` 能原样传）。最多 2000 项；超了、id 不是条目 id、版本号小于 1 时报错（`isError` 和一句话）。工具描述里写明是给记着对话的程序用的，可以不写。
   - 返回的 `update`（只在带了 `seen` 时有）：`changed`（`id`、`seen_revision` 手上的版本号、`revision` 现在的）、`superseded`（`id`、`seen_revision`、`by` 取代它的条目、`revision` 那条现在的版本号）、`gone`（`id`、`revision` 手上的版本号）、`text`（追加用的一段，没有变化时是空串）、`tokens`（`text` 约多少 token）、`full`（`text` 里给了全文的条目 id）、`seen_next`（下次该传的，`[{"id", "revision"}]`，按 id 排）。
   - 不查库，`context_get` 照旧只在内存里那一份条目上算；服务不记会话。
+- `context_get` 的 `seen_proposals`（2026-12-09，`ade-context.md` C3b，规则见 4.4）：
+  - 参数：字符串数组，提议 id（`prop_` 加 26 位大写 ULID）。最多 100 个；超了、id 不对时报错（`isError` 和一句话）。工具描述里写明是给记着对话的程序用的，可以不写。
+  - 返回的 `update` 多两项（只在带了 `seen_proposals` 时有）：`proposals`（处理过的，`[{"id", "action", "title", "status": "accepted" 或 "rejected", "result_item": 写成的条目 id 或 null, "revision": 写成的条目现在的版本号或 null, "note": 审核的人的备注或 null}]`，按 id 排）、`proposals_next`（还没处理的 id，按 id 排）。`text`、`tokens` 含提议那一段。
+  - `result_item`：新建、取代是新写的那条，修改、归档是目标那条；`revision` 只在那条还生效、这次看得到时有。`note` 原样给，`text` 里那份合成一行、转义过。
+  - 带了它时查一次库（按主键，只查这个令牌自己提的，别的令牌的、不存在的回答一样）；不带时不查库。
 - 请求的 `_meta`（2026-12-08，`ade-context.md` C6，规则见第 5 节“提议时记下 agent 手上有什么”）：
   - `tcms/conversation`：对话 id，字符串。`context_get`、`context_read`、`context_propose` 带上时，服务按对话记手上有哪些条目，提议时抄进提议；不带时按令牌记。不是字符串、空串当没带。工具的参数和返回都不变，模型不用知道。
   - 别的 `_meta` 键不看。
@@ -288,6 +300,7 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 - I.P. 拼系统提示词时，在组织规则之后调一次 `context_get`，把固定前缀放进去；按任务挑的那部分放在对话开头。
 - 对话中途条目变了（4.4，2026-12-08 本系统做了，I.P. 那边还没接）：每个对话记着 `seen`，第一轮是返回的 `included`，以后是 `update.seen_next`，每轮调 `context_get` 时带上；`update.text` 不空就追加成一条新消息，不改系统提示词和对话开头。
 - 提议记下 agent 手上有什么（第 5 节，2026-12-08 本系统做了，I.P. 那边还没接）：每个对话一个对话 id，调 `context_get` 和转发模型的 `context_read`、`context_propose` 时写进 MCP 请求的 `_meta`（`tcms/conversation`）；工具参数不变，模型不用知道。要先接上面那条（带 `seen`），记下的才是模型真正手上的。
+- 提议批了还是拒了（4.4，2026-12-09 本系统做了，I.P. 那边还没接）：模型调 `context_propose` 时 I.P. 转发，返回里有 `proposal_id`（`duplicate` 为真时是原来那条，可能是别的令牌提的，查不到结果）；每个对话记着这些 id，每轮调 `context_get` 时作为 `seen_proposals` 带上，以后传 `update.proposals_next`；`update.text` 不空就追加（条目的变化和提议的结果在同一段里）。
 - 员工的 `kb_*` 工具（D-5 原设计）换成本系统的 `context_search`、`context_read`、`context_propose`。
 - I.P. 的岗位记忆（D-1）还在 I.P. 里，开了 `share_memory` 的岗位把对整个团队都成立的内容作为提议发过来（第 5 节“晋升”的最后一条）。
 

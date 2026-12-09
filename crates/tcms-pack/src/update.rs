@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tcms_core::ItemId;
 use tcms_search::{Corpus, CorpusItem, Visibility};
 
-use crate::{block, escape_markers, estimate_tokens, in_prefix};
+use crate::{ProposalOutcome, block, escape_markers, estimate_tokens, in_prefix};
 
 /// `seen` 最多几项。预算最大 20 万 token 时 `included` 可能上千项；一项约 40 字节，一次约 80 KB。
 pub const MAX_SEEN: usize = 2000;
@@ -61,7 +61,15 @@ pub struct Update {
     /// 在 `text` 里给了全文的条目 id，按出现的顺序（算用到一次）。
     pub full: Vec<String>,
     /// 下次该传的 `seen`：改了的换成新版本号，被取代的换成取代它的那条，没了的去掉；按 id 排。
+    /// 请求没带 `seen`（只带了 `seen_proposals`）时是空的、不作数，下次的 `seen` 照旧用 `included`。
     pub seen_next: Vec<Seen>,
+    /// 请求带的 `seen_proposals` 里处理过的（批准、拒绝），按 id 排（[`crate::add_proposals`]）。
+    /// 只在带了 `seen_proposals` 时有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposals: Option<Vec<ProposalOutcome>>,
+    /// 还没处理的提议 id，按 id 排，下次的 `seen_proposals` 传这个。只在带了 `seen_proposals` 时有。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposals_next: Option<Vec<String>>,
 }
 
 /// 查一遍 `seen`：最多 [`MAX_SEEN`] 项，id 是条目 id，版本号从 1 开始。不对时返回给调用方看的一句话。
@@ -231,6 +239,8 @@ pub(crate) fn update(
         tokens: 0,
         full: Vec::new(),
         seen_next,
+        proposals: None,
+        proposals_next: None,
     };
     if changed.is_empty() && superseded.is_empty() && out.gone.is_empty() {
         return out;

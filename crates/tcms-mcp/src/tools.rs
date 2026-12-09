@@ -5,6 +5,8 @@
 //!
 //! `context_get`、`context_read` 顺手记下这个对话手上有哪些条目，`context_propose` 时抄进提议（[`crate::Holdings`]）。
 //! 对话是调用方在请求的 `_meta` 里写的 `tcms/conversation`，没写的按令牌记。
+//!
+//! `context_get` 平时不查库；带了 `seen_proposals` 时按主键查一次这个令牌自己提的那几条提议（`docs/spec.md` 4.4）。
 
 use std::sync::Arc;
 
@@ -12,7 +14,10 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotation
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tcms_core::{Kind, Scope, utc_today, valid_name};
-use tcms_pack::{MAX_SEEN, Request, Section, Seen, check_seen, compile};
+use tcms_pack::{
+    MAX_SEEN, MAX_SEEN_PROPOSALS, OwnProposal, Request, Section, Seen, add_proposals, check_seen,
+    check_seen_proposals, compile,
+};
 use tcms_search::{SearchOptions, Visibility};
 use tcms_store::{Identity, ItemRead, ProposalSeen};
 use tcms_write::{ProposeArgs, ProposeError, reach};
@@ -88,6 +93,13 @@ pub fn list() -> Vec<Tool> {
                         },
                         "description": "给记着对话的程序用，可以不写：手上已有的条目（上一次的 included 或 update.seen_next）。\
                                         写了就多返回 update：哪些改了、被取代了、没了，text 追加成一条新消息，下次传 seen_next"
+                    },
+                    "seen_proposals": {
+                        "type": "array", "maxItems": MAX_SEEN_PROPOSALS,
+                        "items": {"type": "string"},
+                        "description": "给记着对话的程序用，可以不写：你提的、还没看到结果的提议 id（context_propose 返回的 proposal_id，\
+                                        或上一次的 update.proposals_next）。写了就多返回 update.proposals（批了还是拒了，text 里一条一行）\
+                                        和 proposals_next（还没处理的，下次传这个）"
                     }
                 },
                 "required": ["role", "task"]
@@ -209,7 +221,7 @@ pub async fn call(
     let args = Value::Object(args);
     Some(match name {
         "context_get" => match parse(args) {
-            Ok(a) => get(live, who, conversation, a),
+            Ok(a) => get(live, who, conversation, a).await,
             Err(e) => Err(e),
         },
         "context_search" => match parse(args) {
@@ -249,9 +261,12 @@ struct GetArgs {
     budget_tokens: Option<usize>,
     /// 调用方手上的条目。服务不记会话，由调用方拿着。
     seen: Option<Vec<Seen>>,
+    /// 调用方自己提的、还没看到结果的提议 id。带了才查库（按主键，只查这个令牌自己提的）。
+    seen_proposals: Option<Vec<String>>,
 }
 
-fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs) -> Outcome {
+/// 不带 `seen_proposals` 时不查库，只在内存里那一份条目上算，同样的条目和请求输出逐字节相同。
+async fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs) -> Outcome {
     if a.role != who.role {
         return Err(format!("role 和令牌不一致：这个令牌的岗位是 {}", who.role));
     }
@@ -280,10 +295,36 @@ fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs) -> O
     if let Some(seen) = &a.seen {
         check_seen(seen)?;
     }
+    let proposal_ids = a
+        .seen_proposals
+        .as_deref()
+        .map(check_seen_proposals)
+        .transpose()?;
     // 令牌不允许的项目，当作这个项目下没有条目，和不存在的项目一样。
     let project = a.project.as_deref().filter(|p| who.may_use_project(p));
     let visibility =
         Visibility::agent(&who.role, who.team.as_deref(), project).map_err(|e| e.to_string())?;
+    // 提议的结果（docs/spec.md 4.4）：只查这个令牌自己提的，别的令牌的、不存在的当作不存在，回答一样。
+    // 先查库再取内存里那一份条目，批准以后服务已经换上的新索引里拿得到写成的那条的版本号。
+    let own = match &proposal_ids {
+        Some(ids) => Some(
+            live.store()
+                .own_proposals(&who.token_id, ids)
+                .await
+                .map_err(internal)?
+                .into_iter()
+                .map(|p| OwnProposal {
+                    id: p.id,
+                    action: p.action,
+                    title: p.title,
+                    status: p.status,
+                    result_item: p.result_item,
+                    note: p.decision_note,
+                })
+                .collect::<Vec<_>>(),
+        ),
+        None => None,
+    };
     let index = live.current();
     let today = utc_today();
     let mut pack = compile(
@@ -297,6 +338,9 @@ fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs) -> O
         },
     )
     .map_err(internal)?;
+    if let Some(own) = &own {
+        add_proposals(&mut pack, &index, &visibility, own);
+    }
     // 按任务挑中、放了全文的算用到了（固定前缀里的每次都在，不算），更新说明里给了全文的也算，找晋升候选用。
     let full = pack.update.iter().flat_map(|u| &u.full);
     live.record_uses(
@@ -307,8 +351,9 @@ fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs) -> O
             .map(|i| i.id.as_str())
             .chain(full.map(String::as_str)),
     );
-    // 记下这个对话手上有什么：带了 seen 的是 seen_next，没带的从头记这次的 included。
-    match &pack.update {
+    // 记下这个对话手上有什么：带了 seen 的是 seen_next，没带的从头记这次的 included
+    // （只带了 seen_proposals 时也有 update，但它的 seen_next 是空的、不作数）。
+    match pack.update.as_ref().filter(|_| a.seen.is_some()) {
         Some(u) => live
             .held()
             .record_get(&who.token_id, conversation, &u.seen_next, false),
