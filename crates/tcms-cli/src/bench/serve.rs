@@ -3,6 +3,8 @@
 //!
 //! - 启动：取条目、建检索索引、握手；
 //! - `context_get`、`context_search` 经过 stdio 的一次往返（含每次调用核对令牌）；
+//! - `context_get` 带 20 个 `seen_proposals`（10 条批准的、10 条拒掉的）的往返：多查一次库（按主键，只查自己令牌的），
+//!   更新说明里多一段提议的结果，门槛和 `context_get` 一样；
 //! - `context_read`、`context_changes` 经过 stdio 的一次往返（在带令牌范围的只读事务里查 PostgreSQL，行级安全按范围放行）；
 //!   `context_read` 整条读和分段读（`max_chars`、`offset`）各量一次，门槛一样；
 //! - 令牌核对本身（查一次 PostgreSQL）；
@@ -42,6 +44,8 @@ use super::{Percentiles, ms, percentiles, rss_kb, temp_schema};
 
 /// `context_get` 经过 stdio 一次往返的 p95 门槛（1 万条、8 千 token）。编包本身的门槛是 20 毫秒。
 const GET_P95_LIMIT: Duration = Duration::from_millis(30);
+/// 量 `context_get` 带 `seen_proposals` 时传几个提议 id。
+const SEEN_PROPOSALS: usize = 20;
 /// `context_search` 经过 stdio 一次往返的 p95 门槛。检索本身的门槛是 10 毫秒。
 const SEARCH_P95_LIMIT: Duration = Duration::from_millis(15);
 /// `context_read` 经过 stdio 一次往返的 p95 门槛（带令牌范围的只读事务里查一两次 PostgreSQL）。
@@ -104,6 +108,11 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
         );
     };
     row("context_get 往返  ", &m.get, GET_P95_LIMIT);
+    row(
+        &format!("context_get 带 {SEEN_PROPOSALS} 个 seen_proposals "),
+        &m.get_proposals,
+        GET_P95_LIMIT,
+    );
     row("context_search 往返", &m.search, SEARCH_P95_LIMIT);
     row("context_read 往返 ", &m.read, READ_P95_LIMIT);
     row("context_read 分段读", &m.read_part, READ_P95_LIMIT);
@@ -161,6 +170,10 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     let mut failed = false;
     for (bad, what) in [
         (m.get.p95 > GET_P95_LIMIT, "context_get 往返"),
+        (
+            m.get_proposals.p95 > GET_P95_LIMIT,
+            "context_get 带 seen_proposals 往返",
+        ),
         (m.search.p95 > SEARCH_P95_LIMIT, "context_search 往返"),
         (m.read.p95 > READ_P95_LIMIT, "context_read 往返"),
         (m.read_part.p95 > READ_P95_LIMIT, "context_read 分段读往返"),
@@ -266,6 +279,8 @@ fn mb(kb: Option<u64>) -> String {
 struct Measured {
     startup: Duration,
     get: Percentiles,
+    /// `context_get` 带 [`SEEN_PROPOSALS`] 个 `seen_proposals`。
+    get_proposals: Percentiles,
     search: Percentiles,
     read: Percentiles,
     read_part: Percentiles,
@@ -542,6 +557,7 @@ async fn measure(
     // 提议：量完一条马上拒掉，留下 ACCEPTS 条量批准。
     let mut propose = Vec::with_capacity(requests);
     let mut kept = Vec::with_capacity(ACCEPTS);
+    let mut rejected = Vec::new();
     for i in 0..requests {
         let (t_len, b_len) = (gen_.rng.range(4, 12), gen_.rng.range(20, 80));
         let args = json!({
@@ -559,7 +575,8 @@ async fn measure(
         if kept.len() < ACCEPTS {
             kept.push(id);
         } else {
-            tcms_write::reject(store, &id, "bench", None).await?;
+            tcms_write::reject(store, &id, "bench", Some("基准：拒掉")).await?;
+            rejected.push(id);
         }
     }
     let opts = AcceptOptions {
@@ -572,6 +589,54 @@ async fn measure(
         let a = tcms_write::accept(repo, store, id, &opts).await?;
         accept.push(t.elapsed());
         ensure!(!a.already_applied, "批准的结果不对");
+    }
+
+    // context_get 带 seen_proposals（docs/spec.md 4.4）：批准的和拒掉的一共 SEEN_PROPOSALS 条，多查一次库、
+    // 更新说明里多一段提议的结果。先等服务换上批准以后的索引（最后一条写成的条目有了版本号），免得量到后台重建。
+    let mut seen_proposals = kept.clone();
+    seen_proposals.extend(
+        rejected
+            .iter()
+            .take(SEEN_PROPOSALS.saturating_sub(kept.len()))
+            .cloned(),
+    );
+    let last = kept.last().context("没有批准的提议")?;
+    let t = Instant::now();
+    loop {
+        let v = call(
+            &client,
+            "context_get",
+            json!({"role": "r1", "task": "x", "budget_tokens": budget, "seen_proposals": [last]}),
+        )
+        .await?;
+        if !v["update"]["proposals"][0]["revision"].is_null() {
+            break;
+        }
+        ensure!(
+            t.elapsed() < Duration::from_secs(60),
+            "60 秒内服务没换上批准以后的索引"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let get_proposals_args = |task: &(String, Option<String>)| {
+        let mut a = get_args(task);
+        a["seen_proposals"] = json!(seen_proposals);
+        a
+    };
+    call(&client, "context_get", get_proposals_args(&tasks[0])).await?;
+    let mut get_proposals = Vec::with_capacity(requests);
+    for task in &tasks {
+        let t = Instant::now();
+        let v = call(&client, "context_get", get_proposals_args(task)).await?;
+        get_proposals.push(t.elapsed());
+        ensure!(
+            v["update"]["proposals"]
+                .as_array()
+                .is_some_and(|p| p.len() == seen_proposals.len())
+                && v["update"]["text"].as_str().is_some_and(|t| !t.is_empty()),
+            "context_get 带 seen_proposals 的结果不对"
+        );
     }
 
     // 整页保存：第一个文件倒过来排，第一条的正文改一下。
@@ -664,6 +729,7 @@ async fn measure(
     Ok(Measured {
         startup,
         get: percentiles(get),
+        get_proposals: percentiles(get_proposals),
         search: percentiles(search),
         read: percentiles(read),
         read_part: percentiles(read_part),

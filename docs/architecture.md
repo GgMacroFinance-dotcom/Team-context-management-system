@@ -223,7 +223,8 @@ Uploaded-by: 王审核（tok_01JDX4...）
 2. 固定前缀照 `spec.md` 4.2 拼。
 3. 剩下的用 tantivy 按任务描述打分，同分按地位、更新时间、id 排，装到预算为止，装不下的进目录。
 4. 输出里带 `cursor`（取条目时的 `changes` 序号）。
-5. 带了 `seen` 时在同一份条目上算更新说明（`crates/tcms-pack/src/update.rs`，2026-12-08，规则见 `spec.md` 4.4）：`seen` 按 id 排、去重，每项在按 id 排好的条目里二分查找；不在生效条目里的，走一遍条目看谁的 `supersedes` 指向它们。不查库，`tools.rs` 里的 `get` 还是同步函数；2000 项的开销见第 10 节。
+5. 带了 `seen` 时在同一份条目上算更新说明（`crates/tcms-pack/src/update.rs`，2026-12-08，规则见 `spec.md` 4.4）：`seen` 按 id 排、去重，每项在按 id 排好的条目里二分查找；不在生效条目里的，走一遍条目看谁的 `supersedes` 指向它们。不查库；2000 项的开销见第 10 节。
+6. 带了 `seen_proposals` 时 `context_get` 查一次库（2026-12-09，`ade-context.md` C3b）：按主键查这几条提议，只查这个令牌自己提的（`Store::own_proposals`，`WHERE id = ANY($1) AND proposer_token = $2`，不取正文），在取内存里那一份条目之前查；编完包再把处理过的加进更新说明（`crates/tcms-pack/src/proposals.rs`，写成的条目的版本号在内存里那一份上查）。所以 `tools.rs` 里的 `get` 改成了异步函数，但不带 `seen_proposals` 时不查库，和以前一样可重现。提议表不加列、不加迁移：调用方拿着提议 id，处理过的说一次就从 `proposals_next` 里去掉，用不着处理序号。开销见第 10 节。
 
 **`context_changes`**：按序号查 `changes` 表，和两个提交之间的 git diff 等价，但能按范围过滤，也不用 agent 懂 git。
 
@@ -352,6 +353,7 @@ Uploaded-by: 王审核（tok_01JDX4...）
 | 1 万条目、没有变更的全量索引 | 不设 | 63 毫秒 |
 | 只读 git 和解析 1 万条目 | 不设 | 30 毫秒 |
 | `context_get` 经过 stdio 一次往返（`tcms serve --stdio` 子进程，含核对令牌） | p95 < 30 毫秒 | 中位数 8.0 毫秒，p95 10.0 毫秒 |
+| `context_get` 带 20 个 `seen_proposals` 经过 stdio 一次往返（10 条批准的、10 条拒掉的，多查一次库、更新说明里多一段；`ade-context.md` C3b） | p95 < 30 毫秒（和 `context_get` 一样） | 2026-12-09，超级用户，跑了两次：中位数 15.2 / 13.6 毫秒，p95 21.5 / 19.7 毫秒；同一次不带的 `context_get` 中位数 13.6 / 11.7 毫秒，p95 20.3 / 17.2 毫秒，多 1.5 到 2 毫秒（一次按主键查库加拼那一段）。机器上同时有别的 agent 在编译（负载 4 到 9），整体比 11-23 量的慢 |
 | `context_search` 经过 stdio 一次往返 | p95 < 15 毫秒 | 中位数 0.9 毫秒，p95 1.6 毫秒 |
 | `context_read` 经过 stdio 一次往返（带令牌范围的只读事务里查 PostgreSQL） | p95 < 15 毫秒 | 普通账号（行级安全起作用）中位数 0.7 毫秒，p95 0.9 毫秒；超级用户中位数 0.9 毫秒，p95 1.1 毫秒（2026-11-24） |
 | `context_read` 分段读一次往返（`max_chars` 50，从正文前 50 字里的某处读起；`ade-context.md` C2） | p95 < 15 毫秒 | 超级用户中位数 0.75 到 0.96 毫秒，p95 0.91 到 1.28 毫秒；同一次整条读中位数 0.84 到 0.90 毫秒，p95 1.5 到 2.5 毫秒（2026-12-08，跑了两次，同时有几个 agent 在这台机器上编译、跑基准，偏慢） |
@@ -368,7 +370,7 @@ Uploaded-by: 王审核（tok_01JDX4...）
 | 换过 5 次索引以后的物理内存（1 万条，刚换完） | < 160 MB | 约 97 到 106 MB（同上；原来用 glibc 时约 73 到 96 MB，改成专门线程之前约 220 MB，还在涨） |
 | 空闲时内存（1 万条，换过 5 次索引以后不发请求，等 20 秒以上、稳下来） | < 50 MB | 约 40 到 41 MB（原来用 glibc 时约 86 MB，等多久都不降）；1000 条约 27 MB（glibc 约 43 MB） |
 
-`tcms bench index [--items N] [--check]` 量索引这几项，`tcms bench read [--items N] [--requests N] [--budget N] [--check]` 量读的这几项（含找一次晋升候选、带 2000 项 `seen` 编包），`tcms bench serve [--items N] [--requests N] [--budget N] [--check]` 起一个真的 `tcms serve --stdio` 子进程、用 MCP 客户端量服务这几项（提议量完一条马上拒掉，免得撞上每个令牌 20 条的上限；最后留 10 条量批准；再从全公司的记忆里每次挑新的 15 条做成 10 步的整理提议，量 10 次批准），CI 里都带 `--check` 跑。`bench read` 造的条目内容有变化（1500 个中文两字词和 40 个英文词，常见词出现得多，每条 30 到 160 个词，约千分之三是规则、千分之二标了常驻），随机数种子固定。
+`tcms bench index [--items N] [--check]` 量索引这几项，`tcms bench read [--items N] [--requests N] [--budget N] [--check]` 量读的这几项（含找一次晋升候选、带 2000 项 `seen` 编包），`tcms bench serve [--items N] [--requests N] [--budget N] [--check]` 起一个真的 `tcms serve --stdio` 子进程、用 MCP 客户端量服务这几项（`context_get` 另量一项带 20 个 `seen_proposals` 的，用批准的 10 条和拒掉的 10 条；提议量完一条马上拒掉，免得撞上每个令牌 20 条的上限；最后留 10 条量批准；再从全公司的记忆里每次挑新的 15 条做成 10 步的整理提议，量 10 次批准），CI 里都带 `--check` 跑。`bench read` 造的条目内容有变化（1500 个中文两字词和 40 个英文词，常见词出现得多，每条 30 到 160 个词，约千分之三是规则、千分之二标了常驻），随机数种子固定。
 
 加行级安全时（2026-11-24）用普通账号和超级用户各跑了一遍 `bench index`、`bench read`、`bench serve`，别的几项差别都在每次跑的波动以内（比如从头重建 1 万条 266 和 299 毫秒、取出 1 万条 75 和 69 毫秒）。CI 里的账号是超级用户，量不到行级安全的开销。
 

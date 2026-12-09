@@ -10,9 +10,12 @@
 //! - 标题和正文里像起止标记的字（`[ctx_`、`[/ctx_`）前面加一个反斜杠，冒充不了一条的开始和结束
 //!   （[`escape_markers`]）。
 //! - 请求带了调用方手上的条目（`seen`）时，多算一段更新说明（[`Update`]，见 `update.rs`）。
+//! - 调用方自己提的提议批了还是拒了，编完包另加进更新说明（[`add_proposals`]，见 `proposals.rs`）：
+//!   要查库，`compile` 不管，由服务查好传进来。
 //! - 给人看的解释和前缀体检在 [`explain()`]、[`prefix_check`]，编完包另算，不在 `compile` 里。
 
 mod explain;
+mod proposals;
 mod summary;
 mod update;
 
@@ -26,6 +29,10 @@ use tcms_search::{CorpusItem, Error, SearchIndex, Visibility, is_cjk};
 pub use explain::{
     Entry, Explain, PREFIX_WARN_LIST, PREFIX_WARN_TOKENS, Placement, PrefixCheck, ScopeUse,
     explain, prefix_check,
+};
+pub use proposals::{
+    MAX_SEEN_PROPOSALS, NOTE_CHARS, OwnProposal, PROPOSALS_HEAD, ProposalOutcome, add_proposals,
+    check_seen_proposals,
 };
 pub use summary::{SUMMARY_CHARS, summary};
 pub use update::{Changed, MAX_SEEN, Seen, Superseded, UPDATE_HEAD, Update, check_seen};
@@ -806,6 +813,139 @@ mod tests {
             },
             without
         );
+    }
+
+    fn own(
+        id: &str,
+        action: &str,
+        status: &str,
+        result: Option<&str>,
+        note: Option<&str>,
+    ) -> OwnProposal {
+        OwnProposal {
+            id: id.to_owned(),
+            action: action.to_owned(),
+            title: format!("标题 {id}"),
+            status: status.to_owned(),
+            result_item: result.map(ToOwned::to_owned),
+            note: note.map(ToOwned::to_owned),
+        }
+    }
+
+    /// 提议的结果：处理过的一条一行，接在条目那一段后面；没处理的进 proposals_next；
+    /// 写成的条目这次看不到时没有版本号；没带 seen 时也给 update；不带提议时包不变。
+    #[test]
+    fn proposals_in_update() {
+        const P1: &str = "prop_01";
+        const P2: &str = "prop_02";
+        const P3: &str = "prop_03";
+        const P4: &str = "prop_04";
+        let index = SearchIndex::build(corpus()).unwrap();
+        let v = vis(None);
+        let states = [
+            own(P3, "update", "open", None, None),
+            own(
+                P2,
+                "create",
+                "rejected",
+                None,
+                Some("和 ctx_06 重复了。\n别再提"),
+            ),
+            own(P1, "create", "accepted", Some("ctx_05"), None),
+            own(
+                P4,
+                "supersede",
+                "accepted",
+                Some("ctx_03"),
+                Some("改了标题"),
+            ),
+            own(P1, "create", "accepted", Some("ctx_05"), None),
+        ];
+
+        // 没带 seen：先建一份空的更新说明，只有提议那一段。
+        let mut pack = get(&index, &v, "周报怎么写", 8000);
+        let plain = pack.clone();
+        add_proposals(&mut pack, &index, &v, &states);
+        let u = pack.update.clone().expect("带了提议就有更新说明");
+        assert!(u.changed.is_empty() && u.seen_next.is_empty());
+        let outs = u.proposals.as_ref().unwrap();
+        assert_eq!(
+            outs.iter()
+                .map(|o| (o.id.as_str(), o.status.as_str(), o.revision))
+                .collect::<Vec<_>>(),
+            [
+                (P1, "accepted", Some(3)),
+                (P2, "rejected", None),
+                (P4, "accepted", None)
+            ],
+            "ctx_03 在项目 q4 里，这次没声明项目，看不到就没有版本号"
+        );
+        assert_eq!(outs[1].note.as_deref(), Some("和 ctx_06 重复了。\n别再提"));
+        assert_eq!(u.proposals_next.as_deref(), Some(&[P3.to_owned()][..]));
+        assert!(u.text.starts_with(PROPOSALS_HEAD), "{}", u.text);
+        assert!(
+            u.text
+                .contains("（新建：“标题 prop_01”）批准了，写成了 ctx_05 r3，")
+        );
+        assert!(u.text.contains("（取代：“标题 prop_04”）批准了，写成了 ctx_03，要看用 context_read 读。审核的人的备注：“改了标题”\n"));
+        assert!(
+            u.text
+                .contains("被拒绝了。审核的人的备注：“和 ctx_06 重复了。 别再提”")
+        );
+        assert!(!u.text.contains(P3));
+        assert_eq!(u.tokens, estimate_tokens(&u.text));
+        // 包本身不变；同样的输入输出逐字节相同。
+        assert_eq!(
+            (&pack.prefix, &pack.task, &pack.included),
+            (&plain.prefix, &plain.task, &plain.included)
+        );
+        let mut again = get(&index, &v, "周报怎么写", 8000);
+        let mut reversed = states.to_vec();
+        reversed.reverse();
+        add_proposals(&mut again, &index, &v, &reversed);
+        assert_eq!(again, pack);
+
+        // 带了 seen、条目也变了：条目那一段在前，提议那一段接在后面。
+        let mut had = seen_of(&get(&index, &vis(Some("q4")), "周报怎么写", 8000));
+        had.push(seen("ctx_08", 1));
+        let after = SearchIndex::build(Corpus::new(changed_corpus(), 43, None)).unwrap();
+        let mut pack = compile(
+            &after,
+            &Request {
+                visibility: &v,
+                task: "周报怎么写",
+                budget_tokens: 8000,
+                today: "2026-11-23",
+                seen: Some(&had),
+            },
+        )
+        .unwrap();
+        let items_text = pack.update.as_ref().unwrap().text.clone();
+        assert!(items_text.starts_with(UPDATE_HEAD));
+        add_proposals(&mut pack, &after, &v, &states);
+        let u = pack.update.unwrap();
+        assert!(u.text[items_text.len()..].starts_with(&format!("\n{PROPOSALS_HEAD}")));
+        assert_eq!(
+            u.proposals.unwrap()[0].revision,
+            Some(4),
+            "ctx_05 后来改成了 r4"
+        );
+
+        // 都没处理：text 不变（条目没变时是空串），proposals 是空的。
+        let mut pack = get(&index, &v, "周报怎么写", 8000);
+        add_proposals(
+            &mut pack,
+            &index,
+            &v,
+            &[own(P3, "update", "open", None, None)],
+        );
+        let u = pack.update.unwrap();
+        assert_eq!((u.text.as_str(), u.tokens), ("", 0));
+        assert_eq!(u.proposals, Some(Vec::new()));
+        assert_eq!(u.proposals_next, Some(vec![P3.to_owned()]));
+        // 没加提议时没有这两项（JSON 里也不出现）。
+        let u = get_seen(&index, &v, 8000, &[]);
+        assert!(u.proposals.is_none() && u.proposals_next.is_none());
     }
 
     #[test]

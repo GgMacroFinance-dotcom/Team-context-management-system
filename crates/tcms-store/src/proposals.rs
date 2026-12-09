@@ -158,6 +158,20 @@ pub struct ProposalRow {
     pub seen: Option<ProposalSeen>,
 }
 
+/// 一条提议现在处理到哪了，不带正文（`context_get` 的 `seen_proposals` 用，`docs/spec.md` 4.4）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalState {
+    pub id: String,
+    pub action: String,
+    pub title: String,
+    /// `open`、`accepted` 或 `rejected`。
+    pub status: String,
+    /// 批准以后写成了哪一条（改、归档的是目标那条；整理提议没有）。
+    pub result_item: Option<String>,
+    /// 审核的人写的备注。
+    pub decision_note: Option<String>,
+}
+
 /// 取整条提议的 SELECT，后面接条件。写成宏是为了拼出来的仍是字面量。
 macro_rules! select_proposal {
     ($tail:literal) => {
@@ -311,6 +325,37 @@ impl Store {
             .await?
             .as_ref()
             .map(row))
+    }
+
+    /// 这个令牌自己提的、id 在 `ids` 里的提议现在处理到哪了，按 id 排。按主键查，不带正文；
+    /// 别的令牌提的、不存在的不返回（调用方把它们当作不存在，回答一样）。
+    pub async fn own_proposals(
+        &self,
+        token_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<ProposalState>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT id, action, title, status, result_item, decision_note FROM proposals
+             WHERE id = ANY($1) AND proposer_token = $2 ORDER BY id",
+        )
+        .bind(ids)
+        .bind(token_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| ProposalState {
+                id: r.get(0),
+                action: r.get(1),
+                title: r.get(2),
+                status: r.get(3),
+                result_item: r.get(4),
+                decision_note: r.get(5),
+            })
+            .collect())
     }
 
     /// 按状态列（`None` 是全部），先提的在前。
