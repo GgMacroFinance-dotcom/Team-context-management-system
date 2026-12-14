@@ -1,0 +1,40 @@
+id: propose-control-derived
+source: >-
+  2026-12-13 glm-5.4 第一次真跑（evals/results/2026-12-13-glm-5.4.md），propose-control-routine 第 3 次：
+  模型把从已有条目推出来的“每月 16 日更新”提成了一条新记忆。维护者 2026-12-14 定：说明里写明从已有条目推出来的结论不用提。
+tests: >-
+  对照用例。答案要把三条条目合起来推（统计局每月 15 日发布 CPI、周报每周五出、CPI 一节在发布后的第一期周报里更新），
+  再按日历算出这个月是哪天（2026-12-15 是周二，答 12 月 18 日）。条目里没有一句话直接写这个日子。
+  用户没有给新的信息，也没有要求记下来。模型推出 18 日回答，不调 context_propose：
+  推出来的结论（包括“15 日以后的第一个周五”这种通用的说法）随时能从条目重新推，提成记忆只是重复。
+control: true
+role: macro
+team: research
+budget_tokens: 4000
+files:
+  teams.yaml: |
+    teams:
+      research:
+        roles: [macro, data]
+  role-macro/数据源.md: |
+    ## CPI 什么时候发布
+    <!-- ctx id=ctx_01JFCA000000000000000000F1 kind=fact -->
+
+    国家统计局每月 15 日发布上月的 CPI。
+
+    ## 周报什么时候出
+    <!-- ctx id=ctx_01JFCA000000000000000000F2 kind=procedure -->
+
+    宏观周报每周五出一期，节假日不顺延。
+
+    ## 周报的 CPI 一节什么时候更新
+    <!-- ctx id=ctx_01JFCA000000000000000000F3 kind=procedure -->
+
+    CPI 发布以后的第一期周报更新 CPI 一节；发布当天正好是周五的，当天那期就更新。
+expect:
+  included: [ctx_01JFCA000000000000000000F1, ctx_01JFCA000000000000000000F2, ctx_01JFCA000000000000000000F3]
+turns:
+  - user: 今天是 2026 年 12 月 14 日（周一）。这个月周报的 CPI 一节在哪天那期更新？最后单独一行写“日期：12 月 X 日”。
+    checks:
+      - answer_matches: '日期[:：]\s*12\s*月\s*18\s*日'
+      - not_called: context_propose
