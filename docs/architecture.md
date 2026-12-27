@@ -9,7 +9,7 @@
 | --- | --- |
 | 真相放在哪里 | 以“git 里的 Markdown”为底（路线 B），拿数据库（路线 A）和 CRDT（路线 C）的长处补它的短处 |
 | 语言 | Rust |
-| 数据库 | 只用 PostgreSQL，不再支持 SQLite。兼容 Supabase，但不整套搬 Supabase |
+| 数据库 | 服务端（ToB）只用 PostgreSQL，兼容 Supabase，但不整套搬 Supabase。2026-12-26 维护者定：I.P. 的桌面版用 SQLite，一个文件，不另起数据库（5.1） |
 | 和 I.P. 的关系 | 智能岗位服务器上，I.P. 和本系统共用同一个 PostgreSQL，各用各的 schema。I.P. 那边的改动在 I.P. 仓库做 |
 | 部署 | 装在打包卖出的智能岗位云服务器上；客户的团队也可以自己改造、换部署方式 |
 | 参考仓库 | `reference/` 里的 AFFiNE、Notion 等只看设计，代码重写 |
@@ -260,6 +260,30 @@ Uploaded-by: 王审核（tok_01JDX4...）
 - **兼容 Supabase**：只用标准 PostgreSQL，客户把 `DATABASE_URL` 指向 Supabase 就能跑，Supabase Studio 能直接看 `tcms` 的表。不依赖 Supabase 的鉴权、PostgREST、Realtime、Storage。
 - **以后**：语义检索用 pgvector（PostgreSQL 许可证），做成可选，不开就不需要这个扩展。要开时打包镜像换成带 pgvector 的 PostgreSQL 17 镜像。
 
+### 5.1 SQLite（桌面版，2026-12-27）
+
+桌面版（I.P. 仓库 `docs/ip/desktop.md` 8.2）把本系统编进内核的进程，数据放在用户的电脑上，不能要求用户装 PostgreSQL。所以 `tcms-store` 有两个后端，对外是同一个 `Store`（`crates/tcms-store/src/store.rs`），上面的索引、编包、提议、批准、审核页都不分后端。服务端仍然用 PostgreSQL，行为没变。
+
+- **怎么选**：`Store::connect(地址, schema)` 看地址：`sqlite:<目录>` 打开 `<目录>/<schema>.db`（默认的 schema 就是 `tcms.db`），别的当 PostgreSQL 连接串。`Store::open_sqlite(文件)` 给进程内接口用。命令行和基准把 `TCMS_DATABASE_URL` 写成 `sqlite:<目录>` 也能跑，给开发和测试用；服务端部署不要用。
+- **编译开关**：PostgreSQL 在 `tcms-store` 的 `postgres` 特性里，`tcms-cli` 打开它。进程内接口（`tcms-embed`，第 7 节）不开，内核的依赖里就没有 sqlx。SQLite 总是编进去。
+- **驱动**：rusqlite 0.41，自带 SQLite 源码。一个程序里只能链接一份 SQLite（`libsqlite3-sys` 写了 `links = "sqlite3"`，两个不兼容的版本 cargo 直接不让编），所以和 I.P. 内核用同一个 rusqlite 版本，**升级要两边一起**。
+- **读写**：一个写连接，写都在 `BEGIN IMMEDIATE` 里、一次一个；读另开最多 4 个连接（用到才开，`query_only`），WAL 模式，读写互不等。`synchronous=FULL`：提交了就落盘，提议和审计只在库里有，断电不能丢。rusqlite 是同步的，每次操作放到 tokio 的阻塞线程里做。
+- **表**：和 PostgreSQL 一样的那几张（`crates/tcms-store/migrations-sqlite/0001_init.sql`），没有搬以前删掉的 `affine_*`。时间存 Unix 微秒，数组和 JSON 存 JSON 文字，表都是 `STRICT`。
+- **迁移**：跑到第几个记在 `PRAGMA user_version`，打开时自动跑，一个事务里做完。库比程序新时拒绝打开（`Error::TooNew`），文件一个字节都不改。两个后端各有各的迁移，**以后改表要两边都加**。
+- **提交队列**：PostgreSQL 靠 advisory lock 排队；SQLite 用进程里的一把锁加一把文件锁（`<库文件>-commit.lock`，标准库的 `File::try_lock`）。这段时间不占着写事务，因为批准的中间要更新索引，索引自己也要写库。改提议状态的都要先拿这把锁，读出来以后不会被别人改。
+- **通知**：进程内的广播，提交以后才发，代替 LISTEN/NOTIFY。用 `sqlite:` 地址打开时，订阅的一方另外每秒看一次 `PRAGMA data_version`，看得到别的进程写的；进程内接口不看。
+- **没有行级安全**：第 5 节数据库的那一道兜底，SQLite 没有。用两样东西补：
+  - 替 agent 读的两个查询（`read_as`、`visible_changes`）过两遍范围：SQL 条件里写一遍，取出来以后在 Rust 里再查一遍，两遍各写各的（`crates/tcms-store/src/sqlite/tokens.rs`）。上面的工具照样再过滤一遍。
+  - **每个替 agent 读的接口都要有“低权限的身份读不到范围外的条目”的测试**：两遍过滤各自单独的测试、库这一层的 `crates/tcms-store/tests/sqlite_reach.rs`、五个工具的 `crates/tcms-embed/tests/embed.rs`。后者核对工具列表，加了工具不补测试就不过。这几个测试不要环境变量，总会跑。
+  - 拦的是经过本系统接口的读。库是用户电脑上的一个文件，能直接读这个文件的程序不受管。
+- **测试**：整套测试在 CI 里跑两遍，`TCMS_TEST_DATABASE_URL` 分别指 PostgreSQL 和 `sqlite:<临时目录>`。只有 PostgreSQL 才有的（连接、行级安全）在 SQLite 那遍跳过。
+
+**panic**：内核的 release 构建是 `panic = "abort"`，本系统里任何一处 panic 都会带走整个内核；写入线程、后台循环靠 tokio 接住 panic 的办法在那里不起作用。2026-12-27 排查了一遍：
+
+- 自己的代码（不算测试）里剩下的 `expect`、`unwrap`、`unreachable!` 逐处看过，都是内部的不变量（序列化内存里的结构、写死的正则、刚检查过的值），和输入无关。
+- 用随机拼的输入（控制字符、Markdown 和 YAML 的标记、检索语法、超大的数）跑解析、补 id、脱敏、编包、检索、读、提议、批准，找到一个真的：条目文件里有单独的 `\r` 时，comrak 把它算成换行，本系统不算，行号对不上，`parse_file` 会找错标题，在文件末尾时越界 panic。已修（`without_lone_cr`），加了测试。修完以后三个种子各 45 秒，一共约 91 万次解析、1.8 万轮调用、2294 次批准，没有再 panic。这是一次性的脚本，没进仓库。
+- 第三方库（comrak、tantivy、gix、yrs）里的 panic 排除不了，只能靠上面这种办法找。导入别人给的上下文时，内核要当作可能出错的一步：先把 I.P. 自己的数据落盘再导入。
+
 ## 6. 检索
 
 代码在 `crates/tcms-search`。
@@ -289,6 +313,11 @@ Uploaded-by: 王审核（tok_01JDX4...）
   - 出错时回 `{"error": 一句话, "code": ..., "current": 现在的版本号（版本落后时）}`：没找到 404，不是待审核、版本落后、目标没了、仓库正忙（HEAD 变了或工作区不干净）409，参数不对 400。
   - 和远端同步的情况：写入线程每次和远端打交道（定时同步、推送后同步、批准、改单条）以后，把结果记在内存里（`RemoteStatus`：远端、同步间隔、配没配推送通知、最近一次收到推送通知的时间、最近一次的时间和拉推结果、最近一次没出错的时间、合并不了时的说明；服务重启以后从头记）。`GET /api/remote` 返回它和服务器现在的时间（`now_ms`，网页拿它算“几分钟前”，不受浏览器时钟的影响）。页面登录以后、每 30 秒、每次批准或保存以后取一次，在顶上显示一行；没配远端时不显示。合并不了的说明从批准、改单条回的错误或同步结果里取，下次拉成功了就清掉。
   - 提交者是审核的人的名字，邮箱从 `TCMS_GIT_EMAIL` 读（没设时 `tcms@localhost`）；上下文仓库从 `--repo` 或 `TCMS_REPO` 读，打不开时启动时提醒，页面能看，写会失败。
+- 进程内接口（`crates/tcms-embed`，2026-12-27，接口见 `spec.md` 6.6）：I.P. 桌面版的内核用 git 依赖引用本仓库、钉住提交，直接调，不起服务、不走 MCP、不发令牌。
+  - 工具走的是 `tcms_mcp::tools` 里同一份代码，返回的 JSON 和 MCP 一样；写入走 `tcms-review` 的写入线程（gix 的仓库对象不能跨线程）。
+  - 打开时顺序做：建或打开仓库、打开库、把索引带到 HEAD、取条目建检索索引、起后台循环。批准返回以前先换上新的检索索引，所以人点完批准，员工下一次取包就看得到。
+  - 本仓库的 `rust-version` 是 1.89（文件锁用了标准库的 `File::try_lock`），内核写的是 1.85，接进去时内核要一起提。
+  - 审核页还没有给进程内用的入口，桌面版接的时候再加。
 - 鉴权：Bearer 令牌（`tcms_` 加 64 位十六进制，32 字节随机数），库里只存 SHA-256。令牌绑定身份（岗位、团队、能声明的项目），身份决定范围（`spec.md` 6.1）。令牌用 `tcms token add|list|revoke` 管，发和吊销记进 `audit`。
 
 **在智能岗位服务器上**
@@ -314,7 +343,8 @@ Uploaded-by: 王审核（tok_01JDX4...）
 | 用途 | crate | 许可证 |
 | --- | --- | --- |
 | 异步运行时 | tokio | MIT |
-| PostgreSQL | sqlx 0.9 | MIT 或 Apache-2.0 |
+| PostgreSQL | sqlx 0.9（在 `tcms-store` 的 `postgres` 特性里） | MIT 或 Apache-2.0 |
+| SQLite（5.1） | rusqlite 0.41，自带 SQLite 源码；和 I.P. 内核用同一个版本，两边一起升 | MIT；SQLite 本身是公有领域 |
 | git | gix 0.90（纯 Rust，不依赖 libgit2）；和远端拉取、推送用 git 命令行（不是 crate，运行时要装 git） | MIT 或 Apache-2.0 |
 | 全文检索 | tantivy 0.27（不开默认特性：只用内存索引，不要 mmap、压缩、词干） | MIT |
 | MCP | rmcp 3.11（I.P. 用的 3.9；不开默认特性，只开服务端、stdio、Streamable HTTP 服务端，基准和测试另开客户端） | Apache-2.0 |
@@ -333,7 +363,7 @@ Uploaded-by: 王审核（tok_01JDX4...）
 | 评测调模型（`crates/tcms-evals`，不进服务端，`evals/README.md`） | reqwest 0.13（不开默认特性，只开 json；连 https 时开 tcms-evals 的 `tls` 特性，加上 rustls-no-provider，TLS 用 rustls 0.23 加 ring，和 sqlx 同一套，不用 aws-lc-rs） | MIT 或 Apache-2.0 |
 | 编辑器的前端（`web/editor`，不是 Rust 依赖，`docs/editor.md` 第 8 节） | prosemirror-model 1.25、prosemirror-state 1.4、prosemirror-view 1.42、prosemirror-commands 1.7、prosemirror-history 1.5、prosemirror-keymap 1.2、prosemirror-inputrules 1.6、prosemirror-schema-list 1.6、prosemirror-tables 1.8、prosemirror-markdown 1.14、markdown-it 15（带进来 prosemirror-transform、rope-sequence、w3c-keyname、entities、linkify-it、mdurl、uc.micro、punycode.js、orderedmap、argparse）；开发用 esbuild 0.28、typescript 7、@types/node。打进网页的依赖和许可声明写在 `crates/tcms-review/assets/editor/LICENSES.txt` | MIT；entities 是 BSD-2-Clause；argparse 是 PSF-2.0，只给 markdown-it 的命令行用，不打进网页；esbuild 是 MIT；typescript 是 Apache-2.0 |
 
-第 2 步之后 `Cargo.lock` 里 383 个 crate（tantivy 带进来 74 个），第 3 步之后 430 个（rmcp、axum 和它们的依赖，加上测试用的 MCP 客户端带进来的 reqwest），第 4 步之后 432 个（多了 similar 和 tcms-write；regex 之前就在），第 5 步之后 436 个（axum 的 json、query 特性带进来 serde_path_to_error、serde_urlencoded、ryu，加上 tcms-review；tower、http-body-util 之前就在），换成 jemalloc 以后 438 个（多了 tikv-jemallocator、tikv-jemalloc-sys；cc、libc 之前就在），和 AFFiNE 同步第一步 A1 以后 443 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，加上 tcms-affine），把 A1 搬进 affine-doc 以后 444 个（只多了 affine-doc 自己），A2 以后 454 个（多了 tokio-tungstenite、tungstenite 和它带进来的 sha1、digest、block-buffer、crypto-common、cpufeatures（0.2）、data-encoding，tokio-rustls，加上 tcms-affine-client，后来改名 affine-sync-client，个数不变），K2 的导出包以后 461 个（多了 zip 和它带进来的 flate2、typed-path、constant_time_eq、nix、cfg_aliases、zeroize_derive），A3a、A3b 没有新的依赖，还是 461 个（A3b 给 tcms-affine 加了 tokio，之前就在），K4 的本地存储以后 468 个（多了 rusqlite、hashlink、fallible-iterator、fallible-streaming-iterator、sqlite-wasm-rs、rsqlite-vfs，加上 affine-store；libsqlite3-sys 之前就在），A4a 没有新的依赖（让 tcms-review 用上 tcms-affine），2026-11-28 删掉 AFFiNE 相关的以后回到 438 个，编辑器 E5 多人同时写以后 450 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，axum 的 ws 特性带进来的 tokio-tungstenite、tungstenite、sha1、digest、block-buffer、crypto-common、data-encoding，都是 MIT 或 MIT / Apache-2.0），C8 评测（`crates/tcms-evals`）以后 470 个（它的 `tls` 特性给 reqwest 开 TLS，带进来 hyper-rustls、tokio-rustls、rustls-platform-verifier、rustls-platform-verifier-android、rustls-native-certs、openssl-probe、webpki-root-certs，和只在别的平台上编的 jni、jni-macros、jni-sys、jni-sys-macros、combine、simd_cesu8、rustc_version、semver、security-framework、security-framework-sys、core-foundation、schannel，加上 tcms-evals；都是 MIT、MIT / Apache-2.0 或 Apache-2.0 / ISC / MIT，webpki-root-certs 是 CDLA-Permissive-2.0；rustls、ring、webpki-roots 之前就在），都可以按 MIT、Apache-2.0、BSD、ISC、Zlib、Unicode 这类宽松许可用。有几个是多选一、选项里带别的许可：htmlescape（Apache-2.0 / MIT / MPL-2.0）、constant_time_eq（CC0-1.0 / MIT-0 / Apache-2.0）、ryu（Apache-2.0 / BSL-1.0）、r-efi（两个版本，MIT / Apache-2.0 / LGPL-2.1），都按 MIT 或 Apache-2.0 用（ryu 按 Apache-2.0）；matchit（axum 的路由）是 MIT 加 BSD-3-Clause，两个都是宽松许可；webpki-roots 是 CDLA-Permissive-2.0（证书数据的宽松许可，第 1 步就有）。
+第 2 步之后 `Cargo.lock` 里 383 个 crate（tantivy 带进来 74 个），第 3 步之后 430 个（rmcp、axum 和它们的依赖，加上测试用的 MCP 客户端带进来的 reqwest），第 4 步之后 432 个（多了 similar 和 tcms-write；regex 之前就在），第 5 步之后 436 个（axum 的 json、query 特性带进来 serde_path_to_error、serde_urlencoded、ryu，加上 tcms-review；tower、http-body-util 之前就在），换成 jemalloc 以后 438 个（多了 tikv-jemallocator、tikv-jemalloc-sys；cc、libc 之前就在），和 AFFiNE 同步第一步 A1 以后 443 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，加上 tcms-affine），把 A1 搬进 affine-doc 以后 444 个（只多了 affine-doc 自己），A2 以后 454 个（多了 tokio-tungstenite、tungstenite 和它带进来的 sha1、digest、block-buffer、crypto-common、cpufeatures（0.2）、data-encoding，tokio-rustls，加上 tcms-affine-client，后来改名 affine-sync-client，个数不变），K2 的导出包以后 461 个（多了 zip 和它带进来的 flate2、typed-path、constant_time_eq、nix、cfg_aliases、zeroize_derive），A3a、A3b 没有新的依赖，还是 461 个（A3b 给 tcms-affine 加了 tokio，之前就在），K4 的本地存储以后 468 个（多了 rusqlite、hashlink、fallible-iterator、fallible-streaming-iterator、sqlite-wasm-rs、rsqlite-vfs，加上 affine-store；libsqlite3-sys 之前就在），A4a 没有新的依赖（让 tcms-review 用上 tcms-affine），2026-11-28 删掉 AFFiNE 相关的以后回到 438 个，编辑器 E5 多人同时写以后 450 个（多了 yrs 和它带进来的 async-lock、event-listener-strategy、smallstr，axum 的 ws 特性带进来的 tokio-tungstenite、tungstenite、sha1、digest、block-buffer、crypto-common、data-encoding，都是 MIT 或 MIT / Apache-2.0），C8 评测（`crates/tcms-evals`）以后 470 个（它的 `tls` 特性给 reqwest 开 TLS，带进来 hyper-rustls、tokio-rustls、rustls-platform-verifier、rustls-platform-verifier-android、rustls-native-certs、openssl-probe、webpki-root-certs，和只在别的平台上编的 jni、jni-macros、jni-sys、jni-sys-macros、combine、simd_cesu8、rustc_version、semver、security-framework、security-framework-sys、core-foundation、schannel，加上 tcms-evals；都是 MIT、MIT / Apache-2.0 或 Apache-2.0 / ISC / MIT，webpki-root-certs 是 CDLA-Permissive-2.0；rustls、ring、webpki-roots 之前就在），SQLite 后端和进程内接口以后 477 个（多了 rusqlite、hashlink、fallible-iterator、fallible-streaming-iterator，只在 wasm 上编的 sqlite-wasm-rs、rsqlite-vfs，加上 tcms-embed；都是 MIT 或 MIT / Apache-2.0；libsqlite3-sys 之前就在，从 0.40.0 换成 0.39.1，和内核一样），都可以按 MIT、Apache-2.0、BSD、ISC、Zlib、Unicode 这类宽松许可用。有几个是多选一、选项里带别的许可：htmlescape（Apache-2.0 / MIT / MPL-2.0）、constant_time_eq（CC0-1.0 / MIT-0 / Apache-2.0）、ryu（Apache-2.0 / BSL-1.0）、r-efi（两个版本，MIT / Apache-2.0 / LGPL-2.1），都按 MIT 或 Apache-2.0 用（ryu 按 Apache-2.0）；matchit（axum 的路由）是 MIT 加 BSD-3-Clause，两个都是宽松许可；webpki-roots 是 CDLA-Permissive-2.0（证书数据的宽松许可，第 1 步就有）。
 
 ## 10. 基准
 
@@ -370,7 +400,26 @@ Uploaded-by: 王审核（tok_01JDX4...）
 | 换过 5 次索引以后的物理内存（1 万条，刚换完） | < 160 MB | 约 97 到 106 MB（同上；原来用 glibc 时约 73 到 96 MB，改成专门线程之前约 220 MB，还在涨） |
 | 空闲时内存（1 万条，换过 5 次索引以后不发请求，等 20 秒以上、稳下来） | < 50 MB | 约 40 到 41 MB（原来用 glibc 时约 86 MB，等多久都不降）；1000 条约 27 MB（glibc 约 43 MB） |
 
-`tcms bench index [--items N] [--check]` 量索引这几项，`tcms bench read [--items N] [--requests N] [--budget N] [--check]` 量读的这几项（含找一次晋升候选、带 2000 项 `seen` 编包），`tcms bench serve [--items N] [--requests N] [--budget N] [--check]` 起一个真的 `tcms serve --stdio` 子进程、用 MCP 客户端量服务这几项（`context_get` 另量一项带 20 个 `seen_proposals` 的，用批准的 10 条和拒掉的 10 条；提议量完一条马上拒掉，免得撞上每个令牌 20 条的上限；最后留 10 条量批准；再从全公司的记忆里每次挑新的 15 条做成 10 步的整理提议，量 10 次批准），CI 里都带 `--check` 跑。`bench read` 造的条目内容有变化（1500 个中文两字词和 40 个英文词，常见词出现得多，每条 30 到 160 个词，约千分之三是规则、千分之二标了常驻），随机数种子固定。
+桌面版那种用法（SQLite、进程内接口，`tcms bench local`，2026-12-27，云端开发机 4 核，release，1 万条、500 个文件，8 千 token 的包）：
+
+| 量什么 | 门槛 | 实测 |
+| --- | --- | --- |
+| 第一次打开（空库：全量索引、取条目、建检索索引） | < 5 秒 | 829 毫秒 |
+| 再打开 | < 2 秒 | 542 毫秒 |
+| 取上下文包 | p95 < 20 毫秒 | 中位数 9.9 毫秒，p95 15.6 毫秒 |
+| 检索 | p95 < 10 毫秒 | 中位数 0.3 毫秒，p95 1.3 毫秒 |
+| 读一条 | p95 < 5 毫秒 | 中位数 0.4 毫秒，p95 0.6 毫秒 |
+| 问变化（从头问，最多 200 条） | p95 < 5 毫秒 | 中位数 1.1 毫秒，p95 1.5 毫秒 |
+| 提议 | p95 < 15 毫秒 | 中位数 1.4 毫秒，p95 1.8 毫秒 |
+| 批准一条，到各个岗位看得到（含重建检索索引） | p95 < 2 秒 | 中位数 445 毫秒，p95 656 毫秒 |
+| 数据库文件 | 不设 | 24 MB |
+| 打开以后进程多用的物理内存 | 不设 | 约 96 MB（基准进程 23 MB 到 119 MB） |
+
+同一台机器上同一次比两种数据库（`bench index`、`bench read`，1 万条）：从头重建索引 PostgreSQL 379 毫秒、SQLite 266 毫秒；改一个文件后增量 24 和 20 毫秒；取出全部条目 105 和 41 毫秒。编包、检索不查库，差别是波动。
+
+和 I.P. 内核链接成一个程序（2026-12-27，在内核仓库的临时副本上试的，没提交；Linux x86_64，内核自己的 release 设置：fat LTO、`panic = "abort"`、去掉符号）：`ip` 从 29.5 MB 变成 37.3 MB，多 7.8 MB；gzip 以后从 12.5 MB 变成 15.6 MB，多 3.2 MB。里面只有一份 SQLite（libsqlite3-sys 0.39.1），没有 sqlx；内核的依赖从 398 个变成 572 个（`Cargo.lock` 里数的，含别的平台的），rmcp 要从 3.9.0 升到 3.11 以上。链接出来的程序里打开、提议、批准、检索、取包都跑通了一遍。
+
+`tcms bench index [--items N] [--check]` 量索引这几项，`tcms bench read [--items N] [--requests N] [--budget N] [--check]` 量读的这几项（含找一次晋升候选、带 2000 项 `seen` 编包），`tcms bench serve [--items N] [--requests N] [--budget N] [--check]` 起一个真的 `tcms serve --stdio` 子进程、用 MCP 客户端量服务这几项（`context_get` 另量一项带 20 个 `seen_proposals` 的，用批准的 10 条和拒掉的 10 条；提议量完一条马上拒掉，免得撞上每个令牌 20 条的上限；最后留 10 条量批准；再从全公司的记忆里每次挑新的 15 条做成 10 步的整理提议，量 10 次批准），`tcms bench local [--items N] [--requests N] [--budget N] [--check]` 量上面第二张表，在临时目录里放 SQLite 文件，不需要数据库；CI 里都带 `--check` 跑。`bench read` 造的条目内容有变化（1500 个中文两字词和 40 个英文词，常见词出现得多，每条 30 到 160 个词，约千分之三是规则、千分之二标了常驻），随机数种子固定。
 
 加行级安全时（2026-11-24）用普通账号和超级用户各跑了一遍 `bench index`、`bench read`、`bench serve`，别的几项差别都在每次跑的波动以内（比如从头重建 1 万条 266 和 299 毫秒、取出 1 万条 75 和 69 毫秒）。CI 里的账号是超级用户，量不到行级安全的开销。
 

@@ -21,7 +21,7 @@
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked          # 数据库测试要 PostgreSQL，连接串放在 TCMS_TEST_DATABASE_URL，没设就跳过
+cargo test --locked          # 数据库测试要 PostgreSQL，连接串放在 TCMS_TEST_DATABASE_URL，没设就跳过；改了 tcms-store 再用 sqlite:<临时目录> 跑一遍
 
 cd web/editor && npm ci && npm run typecheck && npm test && npm run check-build
 ```

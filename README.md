@@ -67,6 +67,10 @@ I.P. 的员工怎么接（每个岗位一个令牌，每轮开头取一次包）
 
 想先看看审核页：`TCMS_DATABASE_URL=postgres://... scripts/review-demo.sh` 造一个小上下文仓库（schema `tcms_demo`，目录 `./tcms-demo`）、发两个令牌、起服务、让 agent 提 4 条提议，然后打开它打印的地址，用它打印的令牌登录。装了 Playwright 的话，`node scripts/review-walk.js ...`（命令也是它打印的）会在无头浏览器里把审核页点一遍。
 
+## 编进别的程序
+
+I.P. 的桌面版不起服务，把本系统编进自己的进程：`crates/tcms-embed`，数据放在一个 SQLite 文件和一个本地 git 仓库里（`docs/spec.md` 6.6、`docs/architecture.md` 5.1）。还没接进内核。
+
 ## 开发
 
 ```sh
