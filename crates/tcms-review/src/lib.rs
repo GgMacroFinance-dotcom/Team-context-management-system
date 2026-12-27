@@ -11,6 +11,8 @@
 //! - `/hooks/push`：远端推送的 webhook（[`push_hook`]，配了 `TCMS_WEBHOOK_SECRET` 和远端时才有），签名对了马上同步一次。
 //! - 按岗位看包（`/api/pack-options`、`/api/pack`）：和 `context_get` 一样编一个包，带解释和前缀体检（`pack.rs`）。
 //!
+//! 桌面版的内核用 [`local_router`]：一样的网页和接口，登录换成一次性登录码（`local.rs`）。
+//!
 //! 可以整理的（`GET /api/tidy`）：系统找的同一范围里相近的记忆；`POST /api/tidy` 做成一条整理提议，提议页
 //! （`GET /api/proposals/{id}` 的 `tidy`）列出每一步、标出批准时会跳过的，接受时可以带 `skip` 去掉几步。
 //!
@@ -19,6 +21,7 @@
 mod api;
 mod collab;
 mod hooks;
+mod local;
 mod pack;
 mod writer;
 
@@ -31,10 +34,12 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use http::{HeaderValue, StatusCode, header};
 use tcms_mcp::{Live, bearer};
+use tcms_store::Reviewer;
 
 pub use api::{ApiError, proposal_detail, reject_proposal};
 pub use collab::{persist_bench, relay_bench};
 pub use hooks::{MIN_SECRET_LEN, push_hook};
+pub use local::LocalLogins;
 pub use writer::{Contact, RemoteStatus, Writer};
 
 #[derive(Debug, thiserror::Error)]
@@ -62,11 +67,31 @@ pub const DEFAULT_MAX_ASSET_BYTES: usize = 5 * 1024 * 1024;
 #[derive(Clone)]
 struct AppState {
     live: Arc<Live>,
+    auth: Auth,
     /// 多人同时改一条的房间（`docs/editor.md` E5）。
     collab: Arc<collab::Rooms>,
     writer: Writer,
     author_email: String,
     max_asset_bytes: usize,
+}
+
+/// 怎么认审核的人。
+#[derive(Clone)]
+enum Auth {
+    /// 库里的审核令牌（服务端）。
+    Tokens,
+    /// 一次性登录码换来的会话（桌面版）。库里的令牌在这里不认。
+    Local(Arc<LocalLogins>),
+}
+
+impl AppState {
+    /// `secret` 背后的审核的人，认不出时是 `None`。
+    async fn reviewer(&self, secret: &str) -> tcms_store::Result<Option<Reviewer>> {
+        match &self.auth {
+            Auth::Tokens => self.live.store().identify_reviewer(secret).await,
+            Auth::Local(logins) => Ok(logins.identify(secret)),
+        }
+    }
 }
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -82,6 +107,33 @@ img-src 'self' blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none
 
 /// `/review`（网页）和 `/api/...`（要审核的人的令牌）。`/` 跳到 `/review`。
 pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router {
+    let home = Router::new().route("/", get(|| async { Redirect::to("/review") }));
+    guarded(home, &options.allowed_hosts).merge(routes(live, writer, options, Auth::Tokens))
+}
+
+/// 编进别的程序时的审核页：`/review`、`/api/...`、`/collab/...`，不占 `/`。登录用 `logins` 给的一次性登录码。
+pub fn local_router(
+    live: Arc<Live>,
+    writer: Writer,
+    options: ReviewOptions,
+    logins: Arc<LocalLogins>,
+) -> Router {
+    let login = Router::new()
+        .route("/api/login", post(api::login))
+        .with_state(logins.clone());
+    // 外面再包一层，登录接口也只认本机的 `Host`。
+    guarded(login, &options.allowed_hosts).merge(routes(live, writer, options, Auth::Local(logins)))
+}
+
+/// 每条路由都要过的：只认本机（和写明的）`Host`，回答带安全头。
+fn guarded(router: Router, extra_hosts: &[String]) -> Router {
+    let hosts = Arc::new(allowed_hosts(extra_hosts));
+    router
+        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(hosts, check_host))
+}
+
+fn routes(live: Arc<Live>, writer: Writer, options: ReviewOptions, auth: Auth) -> Router {
     let author_email = match options.author_email.trim() {
         "" => tcms_git::Author::default().email,
         e => e.to_owned(),
@@ -90,8 +142,14 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         0 => DEFAULT_MAX_ASSET_BYTES,
         n => n,
     };
+    let index: Arc<str> = match &auth {
+        Auth::Tokens => INDEX_HTML.into(),
+        // 网页看这个标记换登录的说法：本机没有令牌可填。
+        Auth::Local(_) => INDEX_HTML.replacen("<body>", "<body data-local>", 1).into(),
+    };
     let state = AppState {
         live,
+        auth,
         collab: Arc::default(),
         writer,
         author_email,
@@ -126,10 +184,12 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
         ))
         .with_state(state.clone());
     let pages = Router::new()
-        .route("/", get(|| async { Redirect::to("/review") }))
         .route(
             "/review",
-            get(|| async { asset(INDEX_HTML, "text/html; charset=utf-8") }),
+            get(move || {
+                let index = index.to_string();
+                async { asset(index, "text/html; charset=utf-8") }
+            }),
         )
         .route(
             "/review/app.js",
@@ -151,15 +211,10 @@ pub fn router(live: Arc<Live>, writer: Writer, options: ReviewOptions) -> Router
     let collab = Router::new()
         .route("/collab/{id}", get(collab::socket))
         .with_state(state);
-    let hosts = Arc::new(allowed_hosts(&options.allowed_hosts));
-    pages
-        .merge(api)
-        .merge(collab)
-        .layer(middleware::from_fn(security_headers))
-        .layer(middleware::from_fn_with_state(hosts, check_host))
+    guarded(pages.merge(api).merge(collab), &options.allowed_hosts)
 }
 
-fn asset(body: &'static str, content_type: &'static str) -> Response {
+fn asset(body: impl IntoResponse, content_type: &'static str) -> Response {
     let mut r = body.into_response();
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -197,7 +252,7 @@ async fn require_reviewer(State(state): State<AppState>, mut req: Request, next:
             "要先登录（审核的人的令牌）",
         );
     };
-    match state.live.store().identify_reviewer(secret).await {
+    match state.reviewer(secret).await {
         Ok(Some(who)) => {
             req.extensions_mut().insert(who);
             next.run(req).await
@@ -205,7 +260,12 @@ async fn require_reviewer(State(state): State<AppState>, mut req: Request, next:
         Ok(None) => api::error(
             StatusCode::UNAUTHORIZED,
             "login",
-            "令牌无效、已吊销、已过期，或者不是审核的人的令牌（tcms token add --reviewer 发的）",
+            match state.auth {
+                Auth::Tokens => {
+                    "令牌无效、已吊销、已过期，或者不是审核的人的令牌（tcms token add --reviewer 发的）"
+                }
+                Auth::Local(_) => "登录已经失效",
+            },
         ),
         Err(e) => {
             eprintln!("核对令牌时出错：{e}");

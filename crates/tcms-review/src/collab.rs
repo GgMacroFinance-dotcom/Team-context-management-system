@@ -985,7 +985,7 @@ async fn run(state: AppState, item: String, mut s: WebSocket) {
     let Some(hello) = hello.filter(|h| h.kind == "hello") else {
         return close(s, 4001, "先发 hello（带审核的人的令牌）").await;
     };
-    let who = match state.live.store().identify_reviewer(&hello.token).await {
+    let who = match state.reviewer(&hello.token).await {
         Ok(Some(w)) => w,
         Ok(None) => {
             return close(s, 4001, "令牌无效、已吊销、已过期，或者不是审核的人的令牌").await;

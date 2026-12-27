@@ -26,6 +26,7 @@ pub use collab::CollabRoom;
 pub use proposals::{
     Action, HeldFrom, HeldItem, NewProposal, ProposalRow, ProposalSeen, ProposalState, Proposed,
 };
+pub use sqlite::SCHEMA_VERSION as SQLITE_SCHEMA_VERSION;
 pub use store::{CommitLock, Decision, IndexTx, Listener, Store};
 pub use tokens::{
     ALL_PROJECTS, Identity, ItemRead, NewToken, Reviewer, TOKEN_PREFIX, TokenRow, VisibleChange,

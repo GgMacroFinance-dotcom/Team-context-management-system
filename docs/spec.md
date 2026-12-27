@@ -309,7 +309,13 @@ I.P. 的桌面版把本系统编进内核的进程（I.P. 仓库 `docs/ip/deskto
 - `Tcms::reviewer(名字)`：人的入口。`open_proposals`、`proposal`（和审核页的 `GET /api/proposals/{id}` 一样）、`accept`、`reject`。`accept` 返回时各个岗位已经看得到。审计里记成“名字（本机）”。
 - **agent 不能批准自己的提议**：岗位的入口上没有批准的方法，`call` 只认那五个工具。内核只能把岗位的入口交给员工，`reviewer` 只在人点了批准以后用；这一条靠内核守，本系统在进程内分不出是谁在调。
 - `Tcms::reindex()`：往仓库里直接加了提交以后（比如导入 I.P. 包）调。`Tcms::listen_proposals()` 订阅提议的变化。`Tcms::close()` 正常退出时调。
-- 不带远端同步（6.5）和审核页（6.4），桌面版接的时候再定。
+- `Tcms::team_of(岗位)`：`teams.yaml` 里这个岗位属于哪个团队（打开和 `reindex` 时读）。身份里的团队由内核填，不自动填。
+- `Tcms::review_page(名字)`（2026-12-27）：审核页（6.4）的进程内入口，回一组路由和发登录码的 `LocalLogins`。内核把路由挂在自己的端口上（`/review`、`/api/...`、`/collab/...`，不占 `/`），只认本机的 `Host`。
+  - 网页和接口跟服务端的一样，只有登录不同：没有审核令牌，库里的令牌在这里也不认。人在 App 里点“审核”时，内核调 `LocalLogins::link()` 拿到 `/review#login=<登录码>`，用系统浏览器打开；网页用 `POST /api/login`（`{"code": "..."}`，回 `{"token": "..."}`）换一个会话，之后照样带 `Authorization: Bearer`。
+  - 登录码只能用一次、60 秒作废，放在 `#` 后面，不发给服务、不进 `Referer`。不用 cookie，因为 cookie 不分端口。会话只在进程内存里（最多 32 个）和那个标签页里，内核退出就失效。
+  - `link()` 只能在人点了以后调，不能让员工拿到，和 `reviewer` 一样靠内核守。
+- `SCHEMA_VERSION`：这个程序认识的库是第几版，内核升级前备份、判断库是不是更新的程序建的时用。`Tcms::flush()` 把攒着的使用次数写进库。
+- 不带远端同步（6.5）。
 
 ## 7. I.P. 怎么接
 

@@ -3,6 +3,8 @@
 (() => {
   const KEY = "tcms-review-token";
   const main = document.getElementById("main");
+  // 桌面版（编进 OpenIP 里）：没有令牌可填，用地址里的一次性登录码换会话。
+  const local = document.body.hasAttribute("data-local");
   let me = null;
   let proposalStatus = "open";
   let dueWithin = 0;
@@ -169,6 +171,12 @@
     document.getElementById("tabs").hidden = true;
     document.getElementById("who").hidden = true;
     remoteBar.hidden = true;
+    if (local) {
+      return render(h("div", { class: "login panel" },
+        h("h1", {}, "要重新打开"),
+        msg ? h("div", { class: "note err", role: "alert" }, msg) : null,
+        h("p", { class: "muted" }, "请回到 OpenIP，再点一次“审核”。")));
+    }
     const input = h("input", { type: "password", id: "token", autocomplete: "off", spellcheck: "false", placeholder: "tcms_…" });
     const form = h("form", {
       class: "stack",
@@ -1773,5 +1781,21 @@
     return form;
   }
 
-  route();
+  // 地址里带着登录码时先换会话。码只能用一次，先从地址栏和历史里去掉。
+  async function start() {
+    const code = local && location.hash.startsWith("#login=") ? location.hash.slice("#login=".length) : "";
+    if (code) {
+      history.replaceState(null, "", location.pathname);
+      setToken(null);
+      try {
+        setToken((await api("POST", "/api/login", { code })).token);
+      } catch (e) {
+        if (e.status !== 401) render(failNote(e));
+        return;
+      }
+    }
+    route();
+  }
+
+  start();
 })();

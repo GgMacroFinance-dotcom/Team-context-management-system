@@ -5,9 +5,11 @@
 拉下来看：
 
 ```sh
-git submodule update --init --depth 1 reference/notion-mcp-server   # 拉一个
-git submodule update --init --depth 1                               # 全部拉（AFFiNE 很大）
+git submodule update --init --checkout --depth 1 reference/notion-mcp-server   # 拉一个
+git submodule update --init --checkout --depth 1                               # 全部拉（AFFiNE 很大）
 ```
+
+`.gitmodules` 里都写了 `update = none`，所以要带 `--checkout` 才拉。这样 cargo 用 git 依赖引用本仓库（I.P. 桌面版）时不会把它们一起拉下来。
 
 不拉也不影响构建：本仓库的代码不依赖这里的任何东西。
 
