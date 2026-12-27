@@ -71,8 +71,8 @@ pub struct Tcms {
     live: Arc<Live>,
     writer: Writer,
     follow: JoinHandle<()>,
-    /// 上下文仓库里的 `teams.yaml`，打开和 [`Tcms::reindex`] 时读。
-    teams: RwLock<Teams>,
+    /// 上下文仓库里的 `teams.yaml`，打开、[`Tcms::reindex`] 和导入时读。
+    teams: Arc<RwLock<Teams>>,
 }
 
 /// 审核页：路由挂在自己的 HTTP 服务上，`logins` 给打开它的登录码。
@@ -105,7 +105,7 @@ impl Tcms {
         writer.reindex().await.map_err(Error::Index)?;
         let live = Live::load(store).await?;
         let follow = live.spawn_follow();
-        let teams = RwLock::new(read_teams(&writer, &live));
+        let teams = Arc::new(RwLock::new(read_teams(&writer, &live)));
         Ok(Self {
             live,
             writer,
@@ -148,6 +148,7 @@ impl Tcms {
         Ok(Reviewer {
             live: self.live.clone(),
             writer: self.writer.clone(),
+            teams: self.teams.clone(),
             name: one_line("审核的人的名字", name)?,
         })
     }
@@ -174,8 +175,7 @@ impl Tcms {
     pub async fn reindex(&self) -> Result<(), Error> {
         self.writer.reindex().await.map_err(Error::Index)?;
         self.live.refresh().await?;
-        *self.teams.write().unwrap_or_else(PoisonError::into_inner) =
-            read_teams(&self.writer, &self.live);
+        reload_teams(&self.teams, &self.writer, &self.live);
         Ok(())
     }
 
@@ -201,6 +201,10 @@ impl Drop for Tcms {
     fn drop(&mut self) {
         self.follow.abort();
     }
+}
+
+fn reload_teams(teams: &RwLock<Teams>, writer: &Writer, live: &Live) {
+    *teams.write().unwrap_or_else(PoisonError::into_inner) = read_teams(writer, live);
 }
 
 /// 索引到的那个提交里的 `teams.yaml`。没有时是空的；读不了时当没有，写一行日志。
@@ -319,6 +323,7 @@ fn clean(conversation: Option<&str>) -> Option<String> {
 pub struct Reviewer {
     live: Arc<Live>,
     writer: Writer,
+    teams: Arc<RwLock<Teams>>,
     name: String,
 }
 

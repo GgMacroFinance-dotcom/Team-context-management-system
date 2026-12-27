@@ -91,5 +91,6 @@ impl Reviewer {
         if let Err(e) = self.live.refresh().await {
             eprintln!("导入以后更新检索索引失败，过一会儿再试：{e}");
         }
+        crate::reload_teams(&self.teams, &self.writer, &self.live);
     }
 }

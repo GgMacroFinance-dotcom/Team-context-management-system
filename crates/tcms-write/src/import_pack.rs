@@ -22,7 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 use tcms_core::edit::{Edit, ItemText, apply};
 use tcms_core::{
-    ItemId, Kind, NOT_AN_ITEM, ParsedItem, TEAMS_FILE, Teams, parse_file, redact, scope_of_path,
+    ItemId, Kind, NOT_AN_ITEM, ParsedItem, Scope, TEAMS_FILE, Teams, parse_file, redact,
+    scope_of_path, valid_name,
 };
 use tcms_git::{ContextRepo, FileEdit, ObjectId};
 use tcms_store::{Action, Identity, ItemRow, NewProposal, Store};
@@ -124,6 +125,64 @@ pub fn snapshot(repo: &ContextRepo) -> Result<Snapshot, tcms_git::Error> {
         }
     }
     Ok(out)
+}
+
+impl Snapshot {
+    /// 把岗位 `from` 改叫 `to`：岗位目录和 `teams.yaml` 一起改。接入方在两边用不同的岗位名时，导出前统一成它自己的，
+    /// 因为包里带不走“哪个岗位对哪个”的设置。`teams.yaml` 里没写这个岗位、又给了 `team` 时补上。
+    ///
+    /// `to` 已经有自己的内容时报错，什么都不改：混在一起就分不清是谁的了。
+    pub fn rename_role(&mut self, from: &str, to: &str, team: Option<&str>) -> Result<(), String> {
+        for name in [Some(to), team].into_iter().flatten() {
+            if !valid_name(name) {
+                return Err(format!("名字不对：{name}"));
+            }
+        }
+        let mut teams = match self.files.get(TEAMS_FILE) {
+            Some(bytes) => Teams::parse(&String::from_utf8_lossy(bytes))?,
+            None => Teams::default(),
+        };
+        let before = teams.clone();
+        if from != to {
+            let dir = |name: &str| format!("{}/", Scope::Role(name.to_owned()).dir());
+            let (old, new) = (dir(from), dir(to));
+            if teams.team_of_role(to).is_some() || self.files.keys().any(|p| p.starts_with(&new)) {
+                return Err(format!("已经有另一个岗位叫 {to}"));
+            }
+            let moved: Vec<String> = self
+                .files
+                .keys()
+                .filter(|p| p.starts_with(&old))
+                .cloned()
+                .collect();
+            for path in moved {
+                if let Some(bytes) = self.files.remove(&path) {
+                    self.files
+                        .insert(format!("{new}{}", &path[old.len()..]), bytes);
+                }
+            }
+            for def in teams.teams.values_mut() {
+                for role in def.roles.iter_mut().filter(|r| *r == from) {
+                    to.clone_into(role);
+                }
+            }
+        }
+        if let Some(team) = team
+            && teams.team_of_role(to).is_none()
+        {
+            teams
+                .teams
+                .entry(team.to_owned())
+                .or_default()
+                .roles
+                .push(to.to_owned());
+        }
+        if teams != before {
+            self.files
+                .insert(TEAMS_FILE.to_owned(), teams.to_yaml().into_bytes());
+        }
+        Ok(())
+    }
 }
 
 /// 算好了、还没写的一次导入。

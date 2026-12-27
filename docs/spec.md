@@ -310,7 +310,7 @@ I.P. 的桌面版把本系统编进内核的进程（I.P. 仓库 `docs/ip/deskto
 - **agent 不能批准自己的提议**：岗位的入口上没有批准的方法，`call` 只认那五个工具。内核只能把岗位的入口交给员工，`reviewer` 只在人点了批准以后用；这一条靠内核守，本系统在进程内分不出是谁在调。
 - `Tcms::reindex()`：往仓库里直接加了提交以后（比如导入 I.P. 包）调。`Tcms::listen_proposals()` 订阅提议的变化。`Tcms::close()` 正常退出时调。
 - `reviewer` 还有 `preview_import`、`import`、`undo_import`、`head`，`tcms_embed::pack::snapshot(仓库目录)` 读出当前内容，见 6.7。
-- `Tcms::team_of(岗位)`：`teams.yaml` 里这个岗位属于哪个团队（打开和 `reindex` 时读）。身份里的团队由内核填，不自动填。
+- `Tcms::team_of(岗位)`：`teams.yaml` 里这个岗位属于哪个团队（打开、`reindex` 和导入时读）。身份里的团队由内核填，不自动填。
 - `Tcms::review_page(名字)`（2026-12-27）：审核页（6.4）的进程内入口，回一组路由和发登录码的 `LocalLogins`。内核把路由挂在自己的端口上（`/review`、`/api/...`、`/collab/...`，不占 `/`），只认本机的 `Host`。
   - 网页和接口跟服务端的一样，只有登录不同：没有审核令牌，库里的令牌在这里也不认。人在 App 里点“审核”时，内核调 `LocalLogins::link()` 拿到 `/review#login=<登录码>`，用系统浏览器打开；网页用 `POST /api/login`（`{"code": "..."}`，回 `{"token": "..."}`）换一个会话，之后照样带 `Authorization: Bearer`。
   - 登录码只能用一次、60 秒作废，放在 `#` 后面，不发给服务、不进 `Referer`。不用 cookie，因为 cookie 不分端口。会话只在进程内存里（最多 32 个）和那个标签页里，内核退出就失效。
@@ -322,7 +322,7 @@ I.P. 的桌面版把本系统编进内核的进程（I.P. 仓库 `docs/ip/deskto
 
 I.P. 的 `.ipctx` 包（I.P. 仓库 `docs/ip/desktop.md` 第 5 节）里带一份团队上下文。包的格式、校验和、大小和路径的检查由内核管，本系统只管仓库这一边，在 `tcms-write` 的 `import_pack.rs`，由 `tcms-embed` 开放，没有命令行和 MCP 入口。
 
-**导出**：`snapshot` 读 HEAD 里的条目文件、`teams.yaml` 和 `assets/` 下的附件，不带历史；别的文件（`README.md` 等）列在 `left_out`。不打开数据库，不用停服务。
+**导出**：`snapshot` 读 HEAD 里的条目文件、`teams.yaml` 和 `assets/` 下的附件，不带历史；别的文件（`README.md` 等）列在 `left_out`。不打开数据库，不用停服务。接入方在两边用不同的岗位名时（I.P. 的 `team_context.roles.<岗位>.role`），导出前用 `Snapshot::rename_role` 统一成它自己的。
 
 **合进来**：没有 git 历史，按条目 id 比。“上次导入以后改没改过”看调用的人存着的 `baseline`（上次导入时每条的内容哈希，报告里给）。
 

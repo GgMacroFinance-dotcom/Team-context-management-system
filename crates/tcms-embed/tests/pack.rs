@@ -340,3 +340,78 @@ async fn a_write_that_fails_half_way_leaves_nothing() {
     let done = me.import(pack(&list[..1], None)).await.unwrap();
     assert_eq!(ids(&done.added), [A]);
 }
+
+/// 接入方在两边用不同的岗位名：导出前统一成它自己的。
+#[tokio::test]
+async fn snapshot_renames_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    let tcms = open(dir.path()).await;
+    let teams = "teams:\n  research:\n    roles: [macro, data]\n".to_owned();
+    local(&tcms, dir.path(), "teams.yaml", Some(teams)).await;
+    local(
+        &tcms,
+        dir.path(),
+        "role-macro/口径.md",
+        Some(item(A, "口径", "一")),
+    )
+    .await;
+    local(
+        &tcms,
+        dir.path(),
+        "org/规矩.md",
+        Some(item(B, "规矩", "二")),
+    )
+    .await;
+    let mut snap = snapshot(&dir.path().join("context")).unwrap();
+    let original = snap.files.clone();
+
+    // 新名字已经有人用：不改。
+    assert!(snap.rename_role("macro", "data", None).is_err());
+    assert!(snap.rename_role("macro", "../x", None).is_err());
+    assert_eq!(snap.files, original);
+    // 名字没变、也有团队：不改。
+    snap.rename_role("macro", "macro", Some("other")).unwrap();
+    assert_eq!(snap.files, original);
+
+    snap.rename_role("macro", "macro-researcher", None).unwrap();
+    snap.rename_role("legal", "legal", Some("office")).unwrap();
+    let paths: Vec<&str> = snap.files.keys().map(String::as_str).collect();
+    assert_eq!(
+        paths,
+        ["org/规矩.md", "role-macro-researcher/口径.md", "teams.yaml"]
+    );
+
+    // 装进空的一份以后，用新名字的岗位读得到。
+    let empty = tempfile::tempdir().unwrap();
+    let target = open(empty.path()).await;
+    let incoming = Incoming {
+        files: snap.files,
+        source: "src-1".to_owned(),
+        label: "研究组".to_owned(),
+        ..Incoming::default()
+    };
+    target
+        .reviewer("小林")
+        .unwrap()
+        .import(incoming)
+        .await
+        .unwrap();
+    assert_eq!(
+        target.team_of("macro-researcher").as_deref(),
+        Some("research")
+    );
+    assert_eq!(target.team_of("legal").as_deref(), Some("office"));
+    let agent = target
+        .agent(AgentIdentity {
+            name: "小宏".to_owned(),
+            role: "macro-researcher".to_owned(),
+            team: target.team_of("macro-researcher"),
+            projects: Vec::new(),
+        })
+        .unwrap();
+    let args = ReadArgs {
+        id: A.to_owned(),
+        ..ReadArgs::default()
+    };
+    assert!(agent.read(None, args).await.is_ok());
+}
