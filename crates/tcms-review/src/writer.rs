@@ -1,4 +1,4 @@
-//! 写 git 的那个线程：批准提议、改单条、整页保存、传附件、和远端同步。
+//! 写 git 的那个线程：批准提议、改单条、整页保存、传附件、导入、和远端同步。
 //!
 //! gix 的仓库句柄不能在线程之间共享，批准的过程又要跨好几次等数据库，所以放在一个专门的线程里，
 //! 自己的单线程 tokio 运行时、自己的连接池（和服务的提交队列锁是同一把），一次做一件。
@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use tcms_git::{Author, ContextRepo, Remote, RemoteError};
 use tcms_store::Store;
 use tcms_write::{
-    AcceptOptions, Committer, ItemEdit, PageSave, RemoteReport, TidyOutcome, WriteError,
+    AcceptOptions, Committer, ImportArgs, ImportReport, ItemEdit, PageSave, RemoteReport,
+    TidyOutcome, WriteError,
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -46,6 +47,16 @@ enum Job {
         name: String,
         bytes: Vec<u8>,
         max_bytes: usize,
+        actor: String,
+        author: Author,
+    },
+    Import {
+        args: ImportArgs,
+        /// 假的时候只看会做什么。
+        write: bool,
+    },
+    UndoImport {
+        previous: Option<String>,
         actor: String,
         author: Author,
     },
@@ -282,6 +293,37 @@ impl Writer {
         .await
     }
 
+    /// 把另一个组织导出的上下文合进来；`write` 为假时只看会做什么。调用的地方要自己确认是人点的。
+    pub async fn import(&self, args: ImportArgs, write: bool) -> Result<ImportReport, ApiError> {
+        let v = self.send(Job::Import { args, write }).await?;
+        serde_json::from_value(v)
+            .map_err(|e| ApiError::internal(format!("导入的结果读不出来：{e}")))
+    }
+
+    /// 上下文仓库现在的 HEAD，空仓库时是 `None`。
+    pub fn head(&self) -> Result<Option<String>, ApiError> {
+        ContextRepo::open(&self.repo)
+            .and_then(|r| r.head())
+            .map(|h| h.map(|id| id.to_string()))
+            .map_err(|e| ApiError::internal(format!("读上下文仓库 {}：{e}", self.repo.display())))
+    }
+
+    /// 退回一次导入，见 [`tcms_write::undo_import`]。
+    pub async fn undo_import(
+        &self,
+        previous: Option<String>,
+        actor: String,
+        author: Author,
+    ) -> Result<(), ApiError> {
+        self.send(Job::UndoImport {
+            previous,
+            actor,
+            author,
+        })
+        .await
+        .map(|_| ())
+    }
+
     /// 把索引带到上下文仓库的 HEAD（仓库里直接加了提交以后调，比如刚导入）。
     pub async fn reindex(&self) -> Result<(), ApiError> {
         self.send(Job::Reindex).await.map(|_| ())
@@ -454,6 +496,30 @@ async fn run(
                 "commit": done.commit,
                 "remote": done.remote,
             }))
+        }
+        Job::Import { args, write } => {
+            let report = if write {
+                tcms_write::import(&repo, store, &args).await
+            } else {
+                tcms_write::preview_import(&repo, store, &args).await
+            }
+            .map_err(write_error)?;
+            Ok(json!(report))
+        }
+        Job::UndoImport {
+            previous,
+            actor,
+            author,
+        } => {
+            let by = Committer {
+                actor,
+                author,
+                remote: None,
+            };
+            tcms_write::undo_import(&repo, store, previous.as_deref(), &by)
+                .await
+                .map_err(write_error)?;
+            Ok(Value::Null)
         }
         Job::Reindex => {
             tcms_index::reindex(&repo, store, false)

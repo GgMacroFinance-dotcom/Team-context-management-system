@@ -14,6 +14,7 @@
 //! - [`add_asset`]：人在编辑器里上传图片、附件，放进上下文仓库的 `assets/`，一个文件一个提交，也排在这个队里。
 //! - [`sync`]：和上下文仓库的远端同步（拉、索引、推）。批准和改单条配了远端时也会先拉、后推。
 //!   拉下来的新条目没有 id 时补上（[`assign_since`]）。
+//! - [`import`]、[`undo_import`]：把另一个组织导出的上下文合进来，和退回；[`snapshot`]：读出当前内容，导出用。
 //! - [`assign_all`]：`tcms assign-ids`，给整个仓库里没有 id 的条目补 id。
 
 mod accept;
@@ -22,6 +23,7 @@ mod candidates;
 mod conflicts;
 mod edit_item;
 mod ids;
+mod import_pack;
 mod promote;
 mod propose;
 mod review;
@@ -41,6 +43,10 @@ pub use candidates::{
 pub use conflicts::{Conflict, find_conflicts};
 pub use edit_item::{Committer, Edited, ItemEdit, edit_item};
 pub use ids::{AssignedId, IdsAssigned, assign_all, assign_since};
+pub use import_pack::{
+    ImportArgs, ImportItem, ImportReport, ImportSkip, Snapshot, import, preview_import, snapshot,
+    undo_import,
+};
 pub use promote::{promote, promotion_targets, read_teams};
 pub use propose::{
     Draft, MAX_OPEN_PER_AGENT, Proposal, ProposeArgs, ProposeError, item_id_of, propose,

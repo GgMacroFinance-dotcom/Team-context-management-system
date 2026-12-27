@@ -9,8 +9,8 @@ pub mod teams;
 
 pub use edit::{Block, Edit, EditError, ItemText, normalize_body, normalize_title};
 pub use format::{
-    FileDefaults, ParsedFile, ParsedItem, Warning, assign_ids, clean_export_name, parse_file,
-    scope_of_path,
+    FileDefaults, NOT_AN_ITEM, ParsedFile, ParsedItem, Warning, assign_ids, clean_export_name,
+    parse_file, scope_of_path,
 };
 pub use mention::{MENTION_PREFIX, mentions, mentions_id};
 pub use model::{ItemId, Kind, Scope, Status, utc_days_ago, utc_today, valid_date, valid_name};

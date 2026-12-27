@@ -3,12 +3,14 @@
 //! - [`Tcms::open`] 打开一个 SQLite 文件和一个上下文仓库，一个进程里只开一次。
 //! - [`Tcms::agent`] 是一个岗位的入口：取上下文包、搜索、读条目、问变化、提议。身份由内核按岗位给，不发令牌。
 //!   行为和 MCP 的五个工具一样，走的是同一份代码。
-//! - [`Tcms::reviewer`] 是人的入口：看提议、批准、拒绝。
+//! - [`Tcms::reviewer`] 是人的入口：看提议、批准、拒绝，导入另一个组织导出的上下文（[`pack`]）。
 //!
 //! **agent 不能批准自己的提议**：[`Agent`] 上没有批准的方法，[`Agent::call`] 也只认那五个工具。所以内核只能把
 //! [`Agent`] 交给员工，[`Reviewer`] 只在人点了批准以后用。
 //!
 //! 内核的 release 构建是 `panic = "abort"`：TCMS 里的 panic 会带走整个进程，见 `docs/architecture.md` 5.1。
+
+pub mod pack;
 
 use std::path::PathBuf;
 use std::sync::Arc;

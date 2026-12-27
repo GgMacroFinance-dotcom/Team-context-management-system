@@ -22,6 +22,9 @@ pub struct Warning {
     pub message: String,
 }
 
+/// 条目之外还有内容（比如一级标题下的开头几段）时的提示。内容还在文件里，只是检索不到。
+pub const NOT_AN_ITEM: &str = "不在任何二级标题下面的内容不算条目，没有进索引";
+
 /// 从文件里解析出的一条。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedItem {
@@ -301,11 +304,7 @@ pub fn parse_file(path: &str, text: &str) -> ParsedFile {
             }
         }
         if let Some(line) = stray {
-            warn(
-                &mut out,
-                Some(line + 1),
-                "不在任何二级标题下面的内容不算条目，没有进索引".to_owned(),
-            );
+            warn(&mut out, Some(line + 1), NOT_AN_ITEM.to_owned());
         }
     }
 

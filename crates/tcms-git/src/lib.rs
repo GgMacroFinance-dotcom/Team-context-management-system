@@ -182,6 +182,44 @@ impl ContextRepo {
         self.commit_on(parent, edits, message, author)
     }
 
+    /// 让文件回到 `target`（空是空仓库）的样子，做成一个新提交。已经一样时什么都不做，返回 `None`。
+    ///
+    /// 不要求工作区干净：上一个提交往工作区写文件时出了错（比如磁盘满），也要退得回来。只动两个提交之间
+    /// 不一样的文件。
+    pub fn restore(
+        &self,
+        target: Option<ObjectId>,
+        message: &str,
+        author: &Author,
+    ) -> Result<Option<ObjectId>> {
+        let Some(head) = self.head()? else {
+            return Ok(None);
+        };
+        let now = self.files(head)?;
+        let old = match target {
+            Some(t) => self.files(t)?,
+            None => BTreeMap::new(),
+        };
+        let edits = diff_files(&now, &old)
+            .into_iter()
+            .map(|c| match c {
+                Change::Upserted(path) => Ok(FileEdit {
+                    content: Some(self.read_blob(old[&path])?),
+                    path,
+                }),
+                Change::Deleted(path) => Ok(FileEdit {
+                    path,
+                    content: None,
+                }),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if edits.is_empty() {
+            return Ok(None);
+        }
+        self.write_commit(Some(head), &edits, message, author)
+            .map(Some)
+    }
+
     /// 和 [`ContextRepo::commit`] 一样，但要求 HEAD 还是 `parent`（改动是照着 `parent` 算的）。
     /// HEAD 变了返回 [`Error::HeadMoved`]，不提交。
     pub fn commit_on(
@@ -211,7 +249,18 @@ impl ContextRepo {
                 return Err(Error::UntrackedExists(edit.path.clone()));
             }
         }
+        self.write_commit(parent, edits, message, author)
+    }
 
+    /// 写提交、工作区和暂存区。该查的由调用的人先查好。
+    fn write_commit(
+        &self,
+        parent: Option<ObjectId>,
+        edits: &[FileEdit],
+        message: &str,
+        author: &Author,
+    ) -> Result<ObjectId> {
+        let workdir = self.repo.workdir().ok_or(Error::Bare)?.to_owned();
         let base_tree = self.repo.head_tree_id_or_empty()?.detach();
         let mut editor = self.repo.edit_tree(base_tree)?;
         for edit in edits {
