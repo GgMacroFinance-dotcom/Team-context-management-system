@@ -62,6 +62,8 @@ pub async fn run(store: Store, args: ServeArgs) -> Result<()> {
 
     // 行级安全管不了超级用户和带 BYPASSRLS 的账号（docs/architecture.md 第 5 节）。
     match store.bypasses_row_security().await {
+        // SQLite 本来就没有，不是配错了；看不看得到靠程序自己查（docs/architecture.md 5.1）。
+        _ if store.is_sqlite() => {}
         Ok(false) => {}
         Ok(true) => eprintln!(
             "提醒：连数据库的账号是超级用户或带 BYPASSRLS，数据库的行级安全对它不起作用，只剩服务本身按范围过滤；\

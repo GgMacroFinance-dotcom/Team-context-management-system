@@ -12,7 +12,8 @@ repository = "https://github.com/GgMacroFinance-dotcom/Team-context-management-s
 [workspace.dependencies]
 tcms-core = { path = "crates/tcms-core" }
 tcms-git = { path = "crates/tcms-git" }
-tcms-store = { path = "crates/tcms-store" }
+# 库的 crate 不开 postgres 特性，由最后的程序（tcms-cli、tcms-evals）和测试开。
+tcms-store = { path = "crates/tcms-store", default-features = false }
 tcms-index = { path = "crates/tcms-index" }
 tcms-search = { path = "crates/tcms-search" }
 tcms-pack = { path = "crates/tcms-pack" }
@@ -35,6 +36,8 @@ ulid = "3"
 comrak = { version = "1", default-features = false }
 gix = { version = "0.90", default-features = false }
 sqlx = { version = "0.9", default-features = false }
+# 和 I.P. 内核（ip-store）用同一个小版本：两边链接成一个可执行文件，SQLite 只能有一份（docs/architecture.md 5.1）。
+rusqlite = { version = "0.41", features = ["bundled"] }
 tantivy = { version = "0.27", default-features = false }
 rmcp = { version = "3.11", default-features = false }
 # 评测（crates/tcms-evals）调模型用。TLS 是它的 tls 特性，只用 rustls 加 ring（sqlx 已经在用），不用 aws-lc-rs。

@@ -1,6 +1,6 @@
 [package]
 name = "tcms-store"
-description = "PostgreSQL 里的条目索引、版本和变更序号（schema tcms）"
+description = "条目索引、版本、变更序号、提议和令牌：PostgreSQL（schema tcms）或 SQLite（一个文件）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,12 +9,21 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["postgres"]
+# PostgreSQL 后端（ToB）。桌面版的内核引用本仓库时不开，依赖里就没有 sqlx（docs/architecture.md 5.1）。
+postgres = ["dep:sqlx"]
+
 [dependencies]
 getrandom.workspace = true
 sha2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { workspace = true, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "migrate", "macros", "json"] }
+rusqlite.workspace = true
+sqlx = { workspace = true, optional = true, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "migrate", "macros", "json"] }
 thiserror.workspace = true
 tokio.workspace = true
 ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

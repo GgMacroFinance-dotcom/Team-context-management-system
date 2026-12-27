@@ -1,6 +1,6 @@
-//! 服务常驻的一份条目和检索索引，跟着 PostgreSQL 里的变更更新。
+//! 服务常驻的一份条目和检索索引，跟着数据库里的变更更新。
 //!
-//! 索引（`tcms reindex`）写进 PostgreSQL 以后会 `NOTIFY tcms_changes`。服务收到通知、或者每 30 秒，
+//! 索引（`tcms reindex`）写进数据库以后会发通知（PostgreSQL 是 `NOTIFY tcms_changes`，SQLite 是进程内的广播）。服务收到通知、或者每 30 秒，
 //! 查一次最大的变更序号；和手上这份不一样就重新取条目、建检索索引，建好了再换上。换的过程中
 //! 请求继续用旧的那份，不会等。通知丢了（断线重连期间）也会在下一次定时检查时补上。
 //!
@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use tcms_search::{Corpus, SearchIndex};
-use tcms_store::{PgListener, Store};
+use tcms_store::{Listener, Store};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -183,9 +183,9 @@ impl Live {
     }
 }
 
-async fn next(listener: &mut Option<PgListener>) -> Result<(), String> {
+async fn next(listener: &mut Option<Listener>) -> Result<(), String> {
     match listener {
-        Some(l) => l.recv().await.map(|_| ()).map_err(|e| e.to_string()),
+        Some(l) => l.recv().await.map_err(|e| e.to_string()),
         None => std::future::pending().await,
     }
 }

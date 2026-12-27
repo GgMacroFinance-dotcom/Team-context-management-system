@@ -27,4 +27,5 @@ tokio.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
 tcms-git.workspace = true
 tcms-index.workspace = true
+tcms-store = { workspace = true, features = ["postgres"] }
 tempfile.workspace = true

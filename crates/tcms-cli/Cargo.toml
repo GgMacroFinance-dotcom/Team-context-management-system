@@ -25,7 +25,7 @@ tcms-mcp.workspace = true
 tcms-review.workspace = true
 tcms-pack.workspace = true
 tcms-search.workspace = true
-tcms-store.workspace = true
+tcms-store = { workspace = true, features = ["postgres"] }
 tcms-write.workspace = true
 tempfile.workspace = true
 tokio.workspace = true

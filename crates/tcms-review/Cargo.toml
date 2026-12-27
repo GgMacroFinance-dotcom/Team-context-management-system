@@ -32,6 +32,7 @@ yrs.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http-body-util.workspace = true
 tcms-index.workspace = true
+tcms-store = { workspace = true, features = ["postgres"] }
 tempfile.workspace = true
 tokio-tungstenite = "0.29"
 tower.workspace = true

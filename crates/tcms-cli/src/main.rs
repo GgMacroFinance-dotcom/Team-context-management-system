@@ -32,7 +32,7 @@ struct Cli {
     #[arg(long, env = "TCMS_REPO", default_value = ".", global = true)]
     repo: PathBuf,
 
-    /// PostgreSQL 里用的 schema。
+    /// PostgreSQL 里用的 schema；SQLite 时是文件名（<目录>/<schema>.db）。
     #[arg(long, env = "TCMS_SCHEMA", default_value = "tcms", global = true)]
     schema: String,
 
@@ -51,7 +51,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 把上下文仓库的 HEAD 同步进 PostgreSQL。数据库地址从环境变量 TCMS_DATABASE_URL 读。
+    /// 把上下文仓库的 HEAD 同步进数据库。数据库地址从环境变量 TCMS_DATABASE_URL 读。
     Reindex {
         /// 解析所有文件，不只是上次以来改过的。版本号保留。
         #[arg(long)]
@@ -650,15 +650,13 @@ fn open_repo(path: &std::path::Path) -> Result<ContextRepo> {
 
 async fn connect(schema: &str) -> Result<Store> {
     let url = database_url()?;
-    Store::connect(&url, schema)
-        .await
-        .context("连接 PostgreSQL")
+    Store::connect(&url, schema).await.context("连接数据库")
 }
 
 fn database_url() -> Result<String> {
     match std::env::var("TCMS_DATABASE_URL") {
         Ok(url) if !url.is_empty() => Ok(url),
-        _ => bail!("没有设环境变量 TCMS_DATABASE_URL（PostgreSQL 连接串）"),
+        _ => bail!("没有设环境变量 TCMS_DATABASE_URL（PostgreSQL 连接串，或者 sqlite:<目录>）"),
     }
 }
 
