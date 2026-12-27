@@ -1,6 +1,7 @@
 //! 审核页用的 JSON 接口。出错时回 `{"error": "一句话", "code": "...", "current": 版本号?}`。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -20,8 +21,8 @@ use tcms_write::{
     proposal_diff, read_teams, tidy_candidates, tidy_ops, tidy_preview, used_candidates,
 };
 
-use crate::AppState;
 use crate::writer::write_error;
+use crate::{AppState, LocalLogins};
 
 /// 浏览时一次最多列几条。
 const MAX_LIST: usize = 500;
@@ -141,6 +142,27 @@ pub(crate) fn author_for(state: &AppState, who: &Reviewer) -> Author {
     Author {
         name: who.name.clone(),
         email: state.author_email.clone(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Login {
+    code: String,
+}
+
+/// 用一次性登录码换会话（只有桌面版的审核页有，`local.rs`）。
+pub(crate) async fn login(
+    State(logins): State<Arc<LocalLogins>>,
+    payload: Result<Json<Login>, JsonRejection>,
+) -> ApiResult {
+    let Login { code } = body(payload)?;
+    match logins.redeem(&code).map_err(ApiError::internal)? {
+        Some(token) => Ok(Json(json!({ "token": token }))),
+        None => Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "login",
+            "这个链接已经用过或者过期了",
+        )),
     }
 }
 

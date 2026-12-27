@@ -4,23 +4,24 @@
 //! - [`Tcms::agent`] 是一个岗位的入口：取上下文包、搜索、读条目、问变化、提议。身份由内核按岗位给，不发令牌。
 //!   行为和 MCP 的五个工具一样，走的是同一份代码。
 //! - [`Tcms::reviewer`] 是人的入口：看提议、批准、拒绝，导入另一个组织导出的上下文（[`pack`]）。
+//! - [`Tcms::review_page`] 是审核页，挂在内核自己的端口上，用一次性登录码打开。
 //!
 //! **agent 不能批准自己的提议**：[`Agent`] 上没有批准的方法，[`Agent::call`] 也只认那五个工具。所以内核只能把
-//! [`Agent`] 交给员工，[`Reviewer`] 只在人点了批准以后用。
+//! [`Agent`] 交给员工，[`Reviewer`] 和审核页的登录码只在人点了以后用。
 //!
 //! 内核的 release 构建是 `panic = "abort"`：TCMS 里的 panic 会带走整个进程，见 `docs/architecture.md` 5.1。
 
 pub mod pack;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
-use tcms_core::valid_name;
+use tcms_core::{Teams, valid_name};
 use tcms_git::{Author, ContextRepo};
 use tcms_mcp::{Live, conversation_id, tools};
-use tcms_review::Writer;
+use tcms_review::{ReviewOptions, Writer};
 use tcms_store::{ALL_PROJECTS, Identity, PROPOSALS_CHANNEL, Store};
 use tokio::task::JoinHandle;
 
@@ -29,8 +30,12 @@ pub use tcms_mcp::tools::{
 };
 pub use tcms_pack::Seen;
 pub use tcms_review::ApiError as ReviewError;
+pub use tcms_review::LocalLogins;
 pub use tcms_store::{Listener, ProposalRow};
 pub use tcms_write::{AcceptOptions, Draft, ProposeArgs};
+
+/// 这个程序认识的库是第几版（SQLite 的 `PRAGMA user_version`）。打开前想先备份、先看是不是更新的程序建的时用。
+pub const SCHEMA_VERSION: i64 = tcms_store::SQLITE_SCHEMA_VERSION;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -66,6 +71,15 @@ pub struct Tcms {
     live: Arc<Live>,
     writer: Writer,
     follow: JoinHandle<()>,
+    /// 上下文仓库里的 `teams.yaml`，打开和 [`Tcms::reindex`] 时读。
+    teams: RwLock<Teams>,
+}
+
+/// 审核页：路由挂在自己的 HTTP 服务上，`logins` 给打开它的登录码。
+pub struct ReviewPage {
+    /// `/review`、`/review/...`、`/api/...`、`/collab/...`。只认本机的 `Host`。
+    pub router: axum::Router,
+    pub logins: Arc<LocalLogins>,
 }
 
 /// 一个岗位的身份。
@@ -91,10 +105,12 @@ impl Tcms {
         writer.reindex().await.map_err(Error::Index)?;
         let live = Live::load(store).await?;
         let follow = live.spawn_follow();
+        let teams = RwLock::new(read_teams(&writer, &live));
         Ok(Self {
             live,
             writer,
             follow,
+            teams,
         })
     }
 
@@ -136,10 +152,30 @@ impl Tcms {
         })
     }
 
+    /// `teams.yaml` 里这个岗位属于哪个团队，没写时是 `None`。[`AgentIdentity`] 的团队由调用方决定，不自动填。
+    pub fn team_of(&self, role: &str) -> Option<String> {
+        let teams = self.teams.read().unwrap_or_else(PoisonError::into_inner);
+        teams.team_of_role(role).map(str::to_owned)
+    }
+
+    /// 审核页。`name` 是打开它的人，写进审计和提交信息。一个进程里只要一份。
+    pub fn review_page(&self, name: &str) -> Result<ReviewPage, Error> {
+        let logins = Arc::new(LocalLogins::new(one_line("审核的人的名字", name)?));
+        let router = tcms_review::local_router(
+            self.live.clone(),
+            self.writer.clone(),
+            ReviewOptions::default(),
+            logins.clone(),
+        );
+        Ok(ReviewPage { router, logins })
+    }
+
     /// 仓库里直接加了提交以后（比如刚导入），把索引带到 HEAD。返回时各个 [`Agent`] 已经看得到。
     pub async fn reindex(&self) -> Result<(), Error> {
         self.writer.reindex().await.map_err(Error::Index)?;
         self.live.refresh().await?;
+        *self.teams.write().unwrap_or_else(PoisonError::into_inner) =
+            read_teams(&self.writer, &self.live);
         Ok(())
     }
 
@@ -148,11 +184,16 @@ impl Tcms {
         Ok(self.live.store().listen_to(&[PROPOSALS_CHANNEL]).await?)
     }
 
-    /// 停下：把攒着的“条目用了几次”写进库。
-    pub async fn close(self) -> Result<(), Error> {
-        self.follow.abort();
+    /// 把攒着的“条目用了几次”写进库。
+    pub async fn flush(&self) -> Result<(), Error> {
         self.live.flush_uses().await?;
         Ok(())
+    }
+
+    /// 停下，先 [`Tcms::flush`]。
+    pub async fn close(self) -> Result<(), Error> {
+        self.follow.abort();
+        self.flush().await
     }
 }
 
@@ -160,6 +201,22 @@ impl Drop for Tcms {
     fn drop(&mut self) {
         self.follow.abort();
     }
+}
+
+/// 索引到的那个提交里的 `teams.yaml`。没有时是空的；读不了时当没有，写一行日志。
+fn read_teams(writer: &Writer, live: &Live) -> Teams {
+    let index = live.current();
+    let Some(commit) = index.corpus().commit.as_deref() else {
+        return Teams::default();
+    };
+    ContextRepo::open(writer.repo())
+        .map_err(|e| e.to_string())
+        .and_then(|repo| tcms_write::read_teams(&repo, commit))
+        .unwrap_or_else(|e| {
+            eprintln!("读 teams.yaml 出错，岗位都当作没有团队：{e}");
+            None
+        })
+        .unwrap_or_default()
 }
 
 /// 只在目录里还没有仓库时新建；有但打不开时报错，不在上面另建一个。
