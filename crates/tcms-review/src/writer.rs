@@ -216,7 +216,7 @@ impl Writer {
         })
     }
 
-    pub(crate) fn repo(&self) -> &std::path::Path {
+    pub fn repo(&self) -> &std::path::Path {
         &self.repo
     }
 

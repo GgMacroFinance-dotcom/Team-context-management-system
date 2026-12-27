@@ -43,6 +43,8 @@ pub(crate) use proposals::{SqliteCommitLock, SqliteDecision};
 
 /// 迁移，按顺序。跑到第几个记在 `PRAGMA user_version`。
 const MIGRATIONS: &[&str] = &[include_str!("../../migrations-sqlite/0001_init.sql")];
+/// 这个程序认识的库是第几版（`PRAGMA user_version`）。
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 /// 别的连接（别的进程）正在写时最多等多久。
 const BUSY: Duration = Duration::from_secs(10);
 /// 同时最多几个读。

@@ -516,3 +516,89 @@ async fn names_are_checked() {
     assert!(tcms.reviewer("甲 <a@b>").is_err());
     assert!(tcms.reviewer("甲").is_ok());
 }
+
+/// 桌面版的审核页：一次性登录码换会话，拿会话批准，岗位看得到；没有会话、用过的码、别的 `Host` 都进不去。
+#[tokio::test(flavor = "multi_thread")]
+async fn review_page_opens_with_a_one_time_code() {
+    use axum::body::Body;
+    use http::{Request, StatusCode, header};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let tcms = filled(dir.path()).await;
+    assert_eq!(tcms.team_of("macro").as_deref(), Some("research"));
+    assert_eq!(tcms.team_of("nobody"), None);
+    let proposed = agent(&tcms, "macro", None, &[])
+        .propose(None, create("从提议来的"))
+        .await
+        .unwrap();
+    let id = proposed["proposal_id"].as_str().unwrap().to_owned();
+
+    let page = tcms.review_page("我").unwrap();
+    let send = async |method: &str, path: &str, session: &str, host: &str, body: Value| {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, format!("Bearer {session}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let r = page.router.clone().oneshot(req).await.unwrap();
+        let status = r.status();
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    let here = "127.0.0.1:5123";
+
+    let (status, html) = send("GET", "/review", "", here, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(html.contains("<body data-local>"));
+    // `/` 留给内核自己的网页。
+    let (status, _) = send("GET", "/", "", here, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let link = page.logins.link().unwrap();
+    let code = link.strip_prefix("/review#login=").unwrap();
+    for secret in ["", code] {
+        let (status, _) = send("GET", "/api/proposals", secret, here, json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "登录码本身不能当会话用");
+    }
+    let login = json!({"code": code});
+    let (status, _) = send("POST", "/api/login", "", "evil.example.com", login.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send("POST", "/api/login", "", here, login.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let session = serde_json::from_str::<Value>(&body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _) = send("POST", "/api/login", "", here, login).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "只能用一次");
+
+    let (status, body) = send("GET", "/api/me", &session, here, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("我"), "{body}");
+    let path = format!("/api/proposals/{id}/accept");
+    let (status, body) = send("POST", &path, &session, here, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 网页批准以后靠后台换上新索引，不像 `Reviewer::accept` 那样等换好了才返回。
+    let macro_agent = agent(&tcms, "macro", None, &[]);
+    let seen = async {
+        loop {
+            let found = macro_agent.search(SearchArgs {
+                query: "从提议来的".to_owned(),
+                ..SearchArgs::default()
+            });
+            if ids(&found.unwrap(), "hits").len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), seen)
+        .await
+        .expect("批准以后岗位看不到");
+    tcms.close().await.unwrap();
+}
