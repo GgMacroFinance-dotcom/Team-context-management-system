@@ -19,7 +19,7 @@ use tcms_core::valid_name;
 use tcms_git::{Author, ContextRepo};
 use tcms_mcp::{Live, conversation_id, tools};
 use tcms_review::Writer;
-use tcms_store::{ALL_PROJECTS, Identity, Listener, PROPOSALS_CHANNEL, ProposalRow, Store};
+use tcms_store::{ALL_PROJECTS, Identity, PROPOSALS_CHANNEL, Store};
 use tokio::task::JoinHandle;
 
 pub use tcms_mcp::tools::{
@@ -27,6 +27,7 @@ pub use tcms_mcp::tools::{
 };
 pub use tcms_pack::Seen;
 pub use tcms_review::ApiError as ReviewError;
+pub use tcms_store::{Listener, ProposalRow};
 pub use tcms_write::{AcceptOptions, Draft, ProposeArgs};
 
 #[derive(Debug, thiserror::Error)]
