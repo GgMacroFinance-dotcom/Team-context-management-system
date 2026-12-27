@@ -267,7 +267,7 @@ Uploaded-by: 王审核（tok_01JDX4...）
 - **怎么选**：`Store::connect(地址, schema)` 看地址：`sqlite:<目录>` 打开 `<目录>/<schema>.db`（默认的 schema 就是 `tcms.db`），别的当 PostgreSQL 连接串。`Store::open_sqlite(文件)` 给进程内接口用。命令行和基准把 `TCMS_DATABASE_URL` 写成 `sqlite:<目录>` 也能跑，给开发和测试用；服务端部署不要用。
 - **编译开关**：PostgreSQL 在 `tcms-store` 的 `postgres` 特性里，`tcms-cli` 打开它。进程内接口（`tcms-embed`，第 7 节）不开，内核的依赖里就没有 sqlx。SQLite 总是编进去。
 - **驱动**：rusqlite 0.41，自带 SQLite 源码。一个程序里只能链接一份 SQLite（`libsqlite3-sys` 写了 `links = "sqlite3"`，两个不兼容的版本 cargo 直接不让编），所以和 I.P. 内核用同一个 rusqlite 版本，**升级要两边一起**。
-- **读写**：一个写连接，写都在 `BEGIN IMMEDIATE` 里、一次一个；读另开最多 4 个连接（用到才开，`query_only`），WAL 模式，读写互不等。`synchronous=FULL`：提交了就落盘，提议和审计只在库里有，断电不能丢。rusqlite 是同步的，每次操作放到 tokio 的阻塞线程里做。
+- **读写**：一个写连接，写都在 `BEGIN IMMEDIATE` 里、一次一个；读另开最多 4 个连接（用到才开，`query_only`），WAL 模式，读写互不等。别的进程占着写锁时每 1 毫秒试一次，最多等 10 秒；不用 SQLite 自带的 `busy_timeout`，它最后每 100 毫秒才试一次，对方连着写时会一直等不到。`synchronous=FULL`：提交了就落盘，提议和审计只在库里有，断电不能丢。rusqlite 是同步的，每次操作放到 tokio 的阻塞线程里做。
 - **表**：和 PostgreSQL 一样的那几张（`crates/tcms-store/migrations-sqlite/0001_init.sql`），没有搬以前删掉的 `affine_*`。时间存 Unix 微秒，数组和 JSON 存 JSON 文字，表都是 `STRICT`。
 - **迁移**：跑到第几个记在 `PRAGMA user_version`，打开时自动跑，一个事务里做完。库比程序新时拒绝打开（`Error::TooNew`），文件一个字节都不改。两个后端各有各的迁移，**以后改表要两边都加**。
 - **提交队列**：PostgreSQL 靠 advisory lock 排队；SQLite 用进程里的一把锁加一把文件锁（`<库文件>-commit.lock`，标准库的 `File::try_lock`）。这段时间不占着写事务，因为批准的中间要更新索引，索引自己也要写库。改提议状态的都要先拿这把锁，读出来以后不会被别人改。

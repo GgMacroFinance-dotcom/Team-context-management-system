@@ -2,7 +2,9 @@
 
 mod common;
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use common::{open, write};
 use tcms_store::{Error, Store};
@@ -33,6 +35,65 @@ async fn reopens_and_refuses_newer() {
         other => panic!("应该拒绝：{:?}", other.err()),
     }
     assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+/// 几个进程同时第一次打开同一个文件：都打得开，迁移只跑一次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_opens_race_safely() {
+    for _ in 0..30 {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tcms.db");
+        let opens: Vec<_> = (0..8)
+            .map(|_| {
+                let file = file.clone();
+                tokio::spawn(async move { Store::open_sqlite(&file).await.map(drop) })
+            })
+            .collect();
+        for open in opens {
+            open.await.unwrap().unwrap();
+        }
+    }
+}
+
+/// 另一个写连接放开锁马上又抢，也要轮得到这边写。SQLite 自带的 `busy_timeout` 在这里会一直等到超时。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_neighbour_does_not_starve_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tcms.db");
+    let store = Store::open_sqlite(&file).await.unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (locked, wait_locked) = std::sync::mpsc::channel();
+    let neighbour = std::thread::spawn({
+        let stop = stop.clone();
+        move || {
+            let other = rusqlite::Connection::open(&file).unwrap();
+            other.busy_timeout(Duration::from_secs(60)).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            locked.send(()).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(12));
+                other.execute_batch("COMMIT").unwrap();
+                // 两次事务之间只空这么一小会儿，和连着写时差不多。
+                let released = Instant::now();
+                while released.elapsed() < Duration::from_micros(50) {
+                    std::hint::spin_loop();
+                }
+                other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            }
+        }
+    });
+    wait_locked.recv().unwrap();
+    let mut results = Vec::new();
+    for _ in 0..20 {
+        // 只要写锁，不改内容。
+        results.push(store.begin_index(None).await.map(drop));
+        // 让那边把锁抢回去，下一次又要从头等。
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // 先让那边停下再断言。
+    stop.store(true, Ordering::Relaxed);
+    neighbour.join().unwrap();
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
 }
 
 #[tokio::test]
