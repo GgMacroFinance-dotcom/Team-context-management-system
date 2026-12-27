@@ -1,8 +1,9 @@
-//! `tcms bench`：性能基准（`docs/architecture.md` 第 10 节）。都要 TCMS_DATABASE_URL，
-//! 在里面建一个临时 schema，跑完删掉。
+//! `tcms bench`：性能基准（`docs/architecture.md` 第 10 节）。`local` 用临时目录里的 SQLite；别的都要 TCMS_DATABASE_URL，
+//! 在里面建一个临时 schema（SQLite 时是一个临时文件），跑完删掉。
 
 mod data;
 mod index;
+mod local;
 mod read;
 mod serve;
 
@@ -55,6 +56,21 @@ pub enum What {
         #[arg(long)]
         check: bool,
     },
+    /// 桌面版那种用法：SQLite、进程内接口。不需要数据库。
+    Local {
+        /// 造多少条。
+        #[arg(long, default_value_t = 10_000)]
+        items: usize,
+        /// 取包、检索、读、问变化、提议各跑多少次。
+        #[arg(long, default_value_t = 300)]
+        requests: usize,
+        /// 每个包的 token 预算。
+        #[arg(long, default_value_t = 8000)]
+        budget: usize,
+        /// 超过门槛时以非零状态退出（CI 用）。
+        #[arg(long)]
+        check: bool,
+    },
 }
 
 pub async fn run(what: What) -> Result<ExitCode> {
@@ -72,6 +88,12 @@ pub async fn run(what: What) -> Result<ExitCode> {
             budget,
             check,
         } => serve::run(items, requests, budget, check).await,
+        What::Local {
+            items,
+            requests,
+            budget,
+            check,
+        } => local::run(items, requests, budget, check).await,
     }
 }
 

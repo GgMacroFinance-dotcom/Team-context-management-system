@@ -14,7 +14,7 @@
 | 人在哪里编辑 | 第一版不做编辑器：人用 Markdown 文件和一个简单的审核页。以后自己做人用的编辑器（第 8 节）。2026-11-28 维护者定不再和 AFFiNE 同步，之前的同步和 AFFiNE 文档内核都删了 |
 | 语言和许可证 | Rust，MIT |
 | 真相放在哪里 | git 仓库里的 Markdown；PostgreSQL 放提议、令牌、索引等（见 `architecture.md`） |
-| 数据库 | 只用 PostgreSQL，兼容 Supabase；智能岗位服务器上和 I.P. 共用一个库，各用各的 schema |
+| 数据库 | 服务端只用 PostgreSQL，兼容 Supabase；智能岗位服务器上和 I.P. 共用一个库，各用各的 schema。I.P. 的桌面版用 SQLite，一个文件（2026-12-26 维护者定，`architecture.md` 5.1） |
 | 部署 | 装在打包卖出的智能岗位云服务器上，客户团队也能自己改造部署 |
 
 ## 1. 要解决什么
@@ -100,7 +100,7 @@ project:<项目>     ← 和团队、岗位交叉，挂在 org 下面
 
 ### 3.4 存储
 
-条目的真相是一个 git 仓库里的 Markdown 文件：第一层目录是范围，每个二级标题是一条，id 和属性写在标题下的注释里。提议、令牌、变更序号、使用次数、审计和条目索引放在 PostgreSQL（schema `tcms`）。全文检索用进程内的 tantivy，可以随时从 git 重建。
+条目的真相是一个 git 仓库里的 Markdown 文件：第一层目录是范围，每个二级标题是一条，id 和属性写在标题下的注释里。提议、令牌、变更序号、使用次数、审计和条目索引放在 PostgreSQL（schema `tcms`），桌面版里放在一个 SQLite 文件。全文检索用进程内的 tantivy，可以随时从 git 重建。
 
 文件格式、表结构、写入和索引的流程见 [`architecture.md`](architecture.md) 第 2 到 6 节。
 
@@ -213,7 +213,7 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 | `context_propose` | `action`, `item_id?`, `draft`, `reason`, `evidence?` | 提议 id 和找到的矛盾 |
 
 - 调用者的身份（团队、岗位）在连接时由令牌决定，参数里的 `role` 必须和令牌一致，看不到的条目和不存在的条目回答一样。
-- 数据库再拦一道（2026-11-24）：`context_read`、`context_changes` 查 PostgreSQL 时，事务开头写上令牌能看的范围，`items`、`item_versions`、`changes` 的行级安全只放行这些范围；服务本身照样过滤，这一层是兜底（`architecture.md` 第 5 节）。`context_read` 读旧版本时，现在这一版和那个版本当时所在的范围都要看得到。
+- 数据库再拦一道（2026-11-24）：`context_read`、`context_changes` 查 PostgreSQL 时，事务开头写上令牌能看的范围，`items`、`item_versions`、`changes` 的行级安全只放行这些范围；服务本身照样过滤，这一层是兜底（`architecture.md` 第 5 节）。SQLite 没有行级安全，换成两遍过滤和每个读接口一个越权读的测试（`architecture.md` 5.1）。`context_read` 读旧版本时，现在这一版和那个版本当时所在的范围都要看得到。
 - 传输：stdio 和 Streamable HTTP 两种。
 - 第 3 步（2026-11-23）的细节：
   - 前四个工具做了，`context_propose` 第 4 步和提议一起做（见第 5 节的细节）。返回 `proposal_id`、`status`、`duplicate`、`action`、`item_id`、批准后的条目 id `result_item_id`、范围、类型、标题、`conflicts`（id、版本、范围、类型、标题、相近程度 0 到 100）、`redacted`（抹了几处）和一句 `note`。
@@ -242,7 +242,9 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 
 ### 6.2 命令行
 
-`tcms import <dir>`、`tcms reindex`、`tcms get ... [--explain]`（和 `context_get` 一样，调试用；`--seen <JSON 文件>` 和 `seen` 参数一样，多打一段更新说明；`--explain` 见下面）、`tcms search ...`（和 `context_search` 一样）、`tcms proposals [<id>] [--status open|accepted|rejected|all]`（列表；写 id 时看一条：理由、证据、相近的条目、提议时 agent 手上的（第 5 节，6.4）、批准以后的差异；整理提议列出每一步，待审核时写明批准时哪几步会跳过、为什么）、`tcms accept <id> [--title] [--body-file] [--file] [--over N] [--note] [--skip 2,3]`（`--skip` 只用于整理提议，去掉这几步再批准）、`tcms reject <id> [--note]`、`tcms promote <id> [--to team:<团队>|org] --reason ...`（晋升，做成一条提议，见第 5 节）、`tcms suggest-promotions [--json]`（系统找的晋升候选：几个范围都写了的相近条目、用得多的条目，见第 5 节；`--json` 输出 `{"similar": [...], "used": [...]}`）、`tcms suggest-tidy [--json]`（系统找的整理候选：同一范围里相近的记忆，每组建议留哪条，写明这个范围一次最多归档几条；`--json` 输出 `{"scopes": [...]}`）、`tcms tidy [--scope <范围>] [--merge <留下的>,<并进去的>,...]... [--archive <id>:stale|done|wrong]... --reason ...`（人发起一条整理提议，合并在前、归档在后，见第 5 节“整理”）、`tcms review-due [--within N]`（复核日期到了的生效条目，往后 N 天到期的也可以列）、`tcms token add|list|revoke`（给 agent 发令牌，`--reviewer` 发给审核的人；明文只显示一次）、`tcms serve [--stdio] [--sync-secs N] [--max-asset-mb N]`（`--max-asset-mb` 是编辑器里上传图片、附件的大小上限，默认 5）、`tcms sync`（和远端同步一次，见 6.5）、`tcms bench`。
+`tcms import <dir>`、`tcms reindex`、`tcms get ... [--explain]`（和 `context_get` 一样，调试用；`--seen <JSON 文件>` 和 `seen` 参数一样，多打一段更新说明；`--explain` 见下面）、`tcms search ...`（和 `context_search` 一样）、`tcms proposals [<id>] [--status open|accepted|rejected|all]`（列表；写 id 时看一条：理由、证据、相近的条目、提议时 agent 手上的（第 5 节，6.4）、批准以后的差异；整理提议列出每一步，待审核时写明批准时哪几步会跳过、为什么）、`tcms accept <id> [--title] [--body-file] [--file] [--over N] [--note] [--skip 2,3]`（`--skip` 只用于整理提议，去掉这几步再批准）、`tcms reject <id> [--note]`、`tcms promote <id> [--to team:<团队>|org] --reason ...`（晋升，做成一条提议，见第 5 节）、`tcms suggest-promotions [--json]`（系统找的晋升候选：几个范围都写了的相近条目、用得多的条目，见第 5 节；`--json` 输出 `{"similar": [...], "used": [...]}`）、`tcms suggest-tidy [--json]`（系统找的整理候选：同一范围里相近的记忆，每组建议留哪条，写明这个范围一次最多归档几条；`--json` 输出 `{"scopes": [...]}`）、`tcms tidy [--scope <范围>] [--merge <留下的>,<并进去的>,...]... [--archive <id>:stale|done|wrong]... --reason ...`（人发起一条整理提议，合并在前、归档在后，见第 5 节“整理”）、`tcms review-due [--within N]`（复核日期到了的生效条目，往后 N 天到期的也可以列）、`tcms token add|list|revoke`（给 agent 发令牌，`--reviewer` 发给审核的人；明文只显示一次）、`tcms serve [--stdio] [--sync-secs N] [--max-asset-mb N]`（`--max-asset-mb` 是编辑器里上传图片、附件的大小上限，默认 5）、`tcms sync`（和远端同步一次，见 6.5）、`tcms bench index|read|serve|local`（`local` 量桌面版那种用法，不需要数据库）。
+
+数据库地址从 `TCMS_DATABASE_URL` 读：PostgreSQL 连接串，或者 `sqlite:<目录>`（给开发和测试用，`architecture.md` 5.1）。
 
 看包是怎么编出来的（2026-12-08，`ade-context.md` 4.8）：
 
@@ -294,6 +296,21 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 - git 命令有时限（网络 120 秒、本地 60 秒），不弹密码提示、ssh 不问主机密钥，不跑仓库里的钩子、不签名。出错信息里地址带的用户名、密码换成 `***`。
 - 推上去马上同步（webhook，2026-11-24）：配了 `TCMS_WEBHOOK_SECRET`（至少 16 个字符）时，`tcms serve`（HTTP）多一个 `POST /hooks/push`，在 GitHub、Gitea、GitLab 上配成上下文仓库的推送通知，密钥填一样的。签名对了就排进提交队列同步一次（拉、补 id、索引、推），马上回 202，不等同步做完；签名不对回 401，什么都不做。认 GitHub 的 `X-Hub-Signature-256`，Gitea、Forgejo、Gogs 的 `X-Gitea-Signature`（等），都是请求体的 HMAC-SHA256；GitLab 的 `X-Gitlab-Token`。GitHub 建好时发的 ping 回 200、不同步；别的事件也不同步。不看推到了哪个分支：推到别的分支、tcms 自己推上去引起的通知，多同步一次、什么都没拉到。同步做完之前又来了几次，合成一次。推送后同步完，定时同步从头计时；`TCMS_SYNC_SECS=0` 时只靠推送（和批准、改单条），启动时照样先同步一次。只配了密钥、没配远端时不接，启动时提醒一句。审核页顶上那一行写“推送后马上同步”，最近一次是推送引起的写“收到推送后同步”。
 
+### 6.6 进程内接口（桌面版，2026-12-27）
+
+I.P. 的桌面版把本系统编进内核的进程（I.P. 仓库 `docs/ip/desktop.md` 8.2），用 `crates/tcms-embed`，不起 `tcms serve`、不走 MCP。
+
+- `Tcms::open(Options { db, repo })`：SQLite 文件和上下文仓库的目录，没有就建，空仓库也能开。一个进程里只开一次。库比程序新时报错，不动文件。
+- `Tcms::agent(AgentIdentity { name, role, team, projects })`：一个岗位的入口。身份由内核按岗位给，**不发令牌**；名字不合规则时报错。
+  - `get`、`search`、`read`、`changes`、`propose`：和 6.1 的五个工具一样的参数、一样的返回、一样的错误说法。`get` 不用写岗位和团队，从身份来。
+  - `call(对话 id, 工具名, 参数)`：模型发起的调用，照工具的 JSON 参数；`tool_list()` 是工具的定义，`INSTRUCTIONS` 是给模型看的说明。
+  - 对话 id 直接作参数给，代替 6.1 的 `_meta`。
+  - 没处理的提议最多 20 条，按岗位算（6.1 是按令牌）。
+- `Tcms::reviewer(名字)`：人的入口。`open_proposals`、`proposal`（和审核页的 `GET /api/proposals/{id}` 一样）、`accept`、`reject`。`accept` 返回时各个岗位已经看得到。审计里记成“名字（本机）”。
+- **agent 不能批准自己的提议**：岗位的入口上没有批准的方法，`call` 只认那五个工具。内核只能把岗位的入口交给员工，`reviewer` 只在人点了批准以后用；这一条靠内核守，本系统在进程内分不出是谁在调。
+- `Tcms::reindex()`：往仓库里直接加了提交以后（比如导入 I.P. 包）调。`Tcms::listen_proposals()` 订阅提议的变化。`Tcms::close()` 正常退出时调。
+- 不带远端同步（6.5）和审核页（6.4），桌面版接的时候再定。
+
 ## 7. I.P. 怎么接
 
 - I.P. 给每个岗位配上本系统的 MCP 服务器，令牌里写岗位。
@@ -301,6 +318,7 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 - 对话中途条目变了（4.4，2026-12-08 本系统做了，I.P. 那边还没接）：每个对话记着 `seen`，第一轮是返回的 `included`，以后是 `update.seen_next`，每轮调 `context_get` 时带上；`update.text` 不空就追加成一条新消息，不改系统提示词和对话开头。
 - 提议记下 agent 手上有什么（第 5 节，2026-12-08 本系统做了，I.P. 那边还没接）：每个对话一个对话 id，调 `context_get` 和转发模型的 `context_read`、`context_propose` 时写进 MCP 请求的 `_meta`（`tcms/conversation`）；工具参数不变，模型不用知道。要先接上面那条（带 `seen`），记下的才是模型真正手上的。
 - 提议批了还是拒了（4.4，2026-12-09 本系统做了，I.P. 那边还没接）：模型调 `context_propose` 时 I.P. 转发，返回里有 `proposal_id`（`duplicate` 为真时是原来那条，可能是别的令牌提的，查不到结果）；每个对话记着这些 id，每轮调 `context_get` 时作为 `seen_proposals` 带上，以后传 `update.proposals_next`；`update.text` 不空就追加（条目的变化和提议的结果在同一段里）。
+- 桌面版不走 MCP，用进程内接口（6.6）。
 - 员工的 `kb_*` 工具（D-5 原设计）换成本系统的 `context_search`、`context_read`、`context_propose`。
 - I.P. 的岗位记忆（D-1）还在 I.P. 里，开了 `share_memory` 的岗位把对整个团队都成立的内容作为提议发过来（第 5 节“晋升”的最后一条）。
 
@@ -343,4 +361,5 @@ I.P. 一个对话里按任务挑的部分不换（为了缓存），对话中途
 | 5 ✓ | 审核页（在 `tcms serve` 里）、审核的人的令牌、改单条、`tcms review-due`。**已做（2026-11-23）**，只在本地 PostgreSQL 16、测试和无头 Chromium（Playwright 脚本 `scripts/review-walk.js` 对着 `scripts/review-demo.sh` 造的数据点了一遍，21 项）上跑过，没有真人用过 | 浏览器里点一遍 |
 | 6 ✓ | I.P. 接入（在 I.P. 主仓库开 PR）。**已做（2026-11-23，`Intelligent-Position-release` PR #58）**：每个岗位用自己的令牌配一项 MCP 服务器，每轮开头调 `context_get`，固定前缀放进系统提示词（组织规则之后），按任务挑的部分放在对话开头、同一个对话不换；员工用 `context_search`、`context_read`、`context_propose`，`context_get`、`context_changes` 不给模型；本系统出错时那一轮不带、照常进行。接法见 I.P. 仓库的 `docs/ip/team-context.md`。先用假模型测过（本系统用测试里的假服务和本机起的真实 `tcms serve`），真实模型在第 7 步跑了。还没在 Docker 部署里和 I.P. 一起跑 | 先假模型，再真实模型 |
 | 7 ✓ | 评测：一批必须用到团队上下文才能答对的问题，比较接上前后。**已做（2026-11-23，`Intelligent-Position-release` PR #59）**：10 道造的题、15 条造的条目，比较不接、接上（预算 4000 token）、小预算（只列标题）三种配置，I.P. 连本机起的真实 `tcms serve`。维护者定的范围是 `gpt-6-luna` 加 `gpt-6-astra` 对比、上限 10 美元，实际约 0.48 美元。luna 不接 0/30、接上 30/30、小预算 30/30；astra 不接 1/10（判分误判）、接上 10/10、小预算 10/10。小预算时问按任务挑的条目的题，员工每次都自己调了 `context_search`。题目答案几乎是条目原话，只说明链路通了，不说明真实工作里帮了多少；条目少，BM25 够用，还看不出要不要向量检索；`context_propose` 没测。记录在 I.P. 仓库的 `docs/ip/evals/2026-11-23-team-context/` | 真实模型，要花费用，开工前问维护者 |
+| 桌面版 C2 ✓ | SQLite 后端（`architecture.md` 5.1）、进程内接口（6.6）、`tcms bench local`。**已做（2026-12-27，I.P. 仓库 issue #245）**，在开发机的 Linux 上测试和基准跑过，和内核链接成一个程序试过一次；还没接进内核（I.P. 仓库的 C3），没在 Windows、macOS 上编过、跑过 | |
 | 以后 | 人用的编辑器（第 8 节，方案见 `editor.md`）。晋升（人发起、系统找候选、用得多的条目、接 I.P. 岗位记忆）2026-11-24 已做，见第 5 节。从 ADE 吸收的 C1 到 C8（`ade-context.md` 第 5 节）2026-12-08 合进来了（TCMS #72 到 #81）：C1 到 C7 已做；C8 的评测 2026-12-13 用真实模型 glm-5.4 跑了第一遍（9 例都过，`evals/results/2026-12-13-glm-5.4.md`）；C3b 2026-12-09 已做；I.P. 要接 C3、C6 | |

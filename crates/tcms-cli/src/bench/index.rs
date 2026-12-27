@@ -54,7 +54,7 @@ pub async fn run(items: usize, check: bool) -> Result<ExitCode> {
 
     let store = Store::connect(&url, &temp_schema())
         .await
-        .context("连接 PostgreSQL")?;
+        .context("连接数据库")?;
     let result = measure(&repo, &store, &ids, &author).await;
     store.drop_schema().await?;
     let m = result?;

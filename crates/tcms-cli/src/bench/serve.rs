@@ -85,9 +85,7 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     let url = crate::database_url()?;
     let (_dir, repo, mut gen_, files) = make_repo(items)?;
     let schema = temp_schema();
-    let store = Store::connect(&url, &schema)
-        .await
-        .context("连接 PostgreSQL")?;
+    let store = Store::connect(&url, &schema).await.context("连接数据库")?;
     let result = measure(&repo, &store, &url, &schema, &mut gen_, requests, budget).await;
     store.drop_schema().await?;
     let m = result?;

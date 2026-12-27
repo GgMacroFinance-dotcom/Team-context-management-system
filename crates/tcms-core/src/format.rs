@@ -135,6 +135,24 @@ fn content(line: &str) -> &str {
     line.trim_end_matches(['\n', '\r'])
 }
 
+/// 单独的 `\r`（后面不是 `\n`）换成空格。CommonMark 把它也算换行，这里按 `\n` 分行：不换掉的话，comrak 给的行号
+/// 和这里的对不上，标题会找错行，甚至超出文件的末尾。只给 comrak 看，文件的内容不动。
+fn without_lone_cr(text: String) -> String {
+    if !text.contains('\r') {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(if c == '\r' && chars.peek() != Some(&'\n') {
+            ' '
+        } else {
+            c
+        });
+    }
+    out
+}
+
 fn is_blank(line: &str) -> bool {
     line.trim().is_empty()
 }
@@ -209,7 +227,7 @@ pub fn parse_file(path: &str, text: &str) -> ParsedFile {
         end: usize,
         setext: bool,
     }
-    let body_text: String = lines[body_start..].concat();
+    let body_text = without_lone_cr(lines[body_start..].concat());
     let arena = comrak::Arena::new();
     let root = comrak::parse_document(&arena, &body_text, &comrak::Options::default());
     let mut headings = Vec::new();
@@ -791,5 +809,26 @@ mod tests {
             clean_export_name("0123456789abcdef0123456789abcdef.md"),
             "0123456789abcdef0123456789abcdef.md"
         );
+    }
+
+    /// 单独的 `\r` 不算换行：以前会让标题找错行，在文件末尾时越界 panic。
+    #[test]
+    fn lone_cr_does_not_shift_lines() {
+        const A: &str = "ctx_01JDX4M6Q8AAAAAAAAAAAAAAAA";
+        let text = format!("a\rb\r\r\n\n## 标题\r\n<!-- ctx id={A} -->\r\n正文\r还是这一行");
+        let f = parse_file("org/a.md", &text);
+        assert_eq!(f.items.len(), 1, "{f:?}");
+        assert_eq!(f.items[0].title, "标题");
+        assert_eq!(f.items[0].id.as_ref().unwrap().as_str(), A);
+        assert_eq!(f.items[0].body, "正文\r还是这一行");
+        for text in [
+            "\r\r\r# a",
+            "\r\r## a",
+            "x\r\r\r## a\r===",
+            "---\n---\n\r\r# a\r",
+        ] {
+            parse_file("org/a.md", text);
+            assign_ids("org/a.md", text);
+        }
     }
 }

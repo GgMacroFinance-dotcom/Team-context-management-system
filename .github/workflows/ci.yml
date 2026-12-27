@@ -42,12 +42,21 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: test
         run: cargo test --locked
+      # 同一套测试对 SQLite 再跑一遍（docs/architecture.md 5.1）。
+      - name: test (sqlite)
+        run: TCMS_TEST_DATABASE_URL="sqlite:$RUNNER_TEMP/tcms-sqlite" cargo test --locked
+      # 桌面版的内核只用这个 crate，不带 PostgreSQL：单独编一遍，依赖里也不能有 sqlx。
+      - name: embed without postgres
+        run: |
+          cargo check --locked -p tcms-embed
+          if cargo tree --locked -p tcms-embed -e normal --prefix none | grep '^sqlx'; then exit 1; fi
       - name: bench
         run: |
           cargo build --release --locked -p tcms-cli
           ./target/release/tcms bench index --check
           ./target/release/tcms bench read --check
           ./target/release/tcms bench serve --check
+          ./target/release/tcms bench local --check
 
   # 编辑器的前端（web/editor，docs/editor.md）：类型检查、Markdown 往返测试、提交的打包结果是不是最新的。
   editor:

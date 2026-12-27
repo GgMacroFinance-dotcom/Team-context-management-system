@@ -19,6 +19,10 @@ async fn agent_reads_are_limited_by_row_security() {
         eprintln!("没有设 TCMS_TEST_DATABASE_URL，跳过");
         return;
     };
+    if url.starts_with("sqlite:") {
+        eprintln!("只测 PostgreSQL，跳过");
+        return;
+    }
     let suffix = ulid::Ulid::generate().to_string().to_lowercase();
     let role = format!("tcms_t_rls_{suffix}");
     let schema = format!("tcms_t_rls_{suffix}");

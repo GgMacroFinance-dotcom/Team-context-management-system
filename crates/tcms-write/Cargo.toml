@@ -22,5 +22,6 @@ tcms-store.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+tcms-store = { workspace = true, features = ["postgres"] }
 tempfile.workspace = true
 tokio.workspace = true

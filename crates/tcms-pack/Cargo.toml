@@ -17,6 +17,6 @@ tcms-search.workspace = true
 [dev-dependencies]
 tcms-git.workspace = true
 tcms-index.workspace = true
-tcms-store.workspace = true
+tcms-store = { workspace = true, features = ["postgres"] }
 tempfile.workspace = true
 tokio.workspace = true

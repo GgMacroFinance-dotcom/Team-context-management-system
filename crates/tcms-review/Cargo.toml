@@ -19,6 +19,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tcms-core.workspace = true
 tcms-git.workspace = true
+tcms-index.workspace = true
 tcms-mcp.workspace = true
 tcms-pack.workspace = true
 tcms-search.workspace = true
@@ -31,7 +32,7 @@ yrs.workspace = true
 [dev-dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http-body-util.workspace = true
-tcms-index.workspace = true
+tcms-store = { workspace = true, features = ["postgres"] }
 tempfile.workspace = true
 tokio-tungstenite = "0.29"
 tower.workspace = true

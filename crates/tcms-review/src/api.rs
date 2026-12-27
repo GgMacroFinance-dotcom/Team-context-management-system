@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tcms_core::{Kind, Scope, Teams, utc_today};
 use tcms_git::{Author, ContextRepo};
 use tcms_search::{SearchOptions, Visibility};
-use tcms_store::{Identity, ItemRow, ProposalRow, Reviewer};
+use tcms_store::{Identity, ItemRow, ProposalRow, Reviewer, Store};
 use tcms_write::{
     AcceptOptions, Conflict, ItemEdit, MIN_USE_DAYS, MIN_USES, PageItem, PageSave, ProposeError,
     StepResult, TidyArgs, USE_WINDOW_DAYS, default_path, promotion_candidates, promotion_targets,
@@ -30,8 +30,9 @@ const MAX_CANDIDATES: usize = 50;
 /// 整理候选一次最多列几组（所有范围加起来）。
 const MAX_TIDY_GROUPS: usize = 50;
 
+/// 出错了：一句给人看的话，加上网页、调用方认的代码。
 #[derive(Debug)]
-pub(crate) struct ApiError {
+pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
@@ -59,11 +60,13 @@ impl ApiError {
         &self.message
     }
 
-    pub(crate) fn code(&self) -> &'static str {
+    /// 哪一种错：`not_found`、`not_open`、`stale`、`target_gone`、`invalid`、`repo_busy`、`internal` 等。
+    pub fn code(&self) -> &'static str {
         self.code
     }
 
-    pub(crate) fn current(&self) -> Option<i32> {
+    /// `stale` 时条目现在是第几版（看过以后在 `over_revision` 里写上它再批准）。
+    pub fn current(&self) -> Option<i32> {
         self.current
     }
 
@@ -77,6 +80,14 @@ impl ApiError {
         self
     }
 }
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -209,12 +220,16 @@ fn item_brief(r: &ItemRow) -> Value {
 }
 
 pub(crate) async fn proposal(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult {
-    let store = state.live.store();
-    let Some(p) = store.get_proposal(&id).await.map_err(store_error)? else {
-        return Err(not_found("条提议", &id));
+    proposal_detail(state.live.store(), &id).await.map(Json)
+}
+
+/// 一条提议给审核的人看的全部内容：提议本身、目标条目现在的样子、差异、相近的条目、提议时 agent 手上的。
+pub async fn proposal_detail(store: &Store, id: &str) -> Result<Value, ApiError> {
+    let Some(p) = store.get_proposal(id).await.map_err(store_error)? else {
+        return Err(not_found("条提议", id));
     };
     if p.action == "tidy" {
-        return tidy_proposal(state, p).await;
+        return tidy_proposal(store, p).await;
     }
     let current: Option<ItemRow> = match &p.item_id {
         Some(item) => store.get_item(item).await.map_err(store_error)?,
@@ -263,7 +278,7 @@ pub(crate) async fn proposal(State(state): State<AppState>, Path(id): Path<Strin
     };
     // 提议时 agent 手上的（服务记的）：人发起的提议没有这一块（null）。
     let held = tcms_write::held_view(&p, &rows);
-    Ok(Json(json!({
+    Ok(json!({
         "proposal": p,
         "promotion": promotion,
         "current": current.as_ref().map(item_brief),
@@ -272,7 +287,7 @@ pub(crate) async fn proposal(State(state): State<AppState>, Path(id): Path<Strin
         "conflicts": conflicts,
         "default_file": default_file,
         "held": held,
-    })))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -313,11 +328,9 @@ pub(crate) async fn accept(
 
 /// 一条整理提议（`docs/spec.md` 第 5 节“整理”）：每一步。待审核时照索引里现在的样子算好批准时哪几步会跳过、为什么
 /// （`done` 为假的那几步，`reason` 是原因）；处理过的只列步骤，做了哪几步写在提交信息里。
-async fn tidy_proposal(state: AppState, p: ProposalRow) -> ApiResult {
+async fn tidy_proposal(store: &Store, p: ProposalRow) -> Result<Value, ApiError> {
     let steps: Vec<StepResult> = if p.status == "open" {
-        tidy_preview(state.live.store(), &p)
-            .await
-            .map_err(write_error)?
+        tidy_preview(store, &p).await.map_err(write_error)?
     } else {
         tidy_ops(&p)
             .map_err(ApiError::internal)?
@@ -331,7 +344,7 @@ async fn tidy_proposal(state: AppState, p: ProposalRow) -> ApiResult {
             })
             .collect()
     };
-    Ok(Json(json!({
+    Ok(json!({
         "proposal": p,
         "tidy": {"steps": steps},
         "promotion": null,
@@ -340,7 +353,7 @@ async fn tidy_proposal(state: AppState, p: ProposalRow) -> ApiResult {
         "diff": [],
         "conflicts": [],
         "default_file": null,
-    })))
+    }))
 }
 
 /// 系统找的整理候选（`docs/spec.md` 第 5 节“整理”）：同一个范围里相近的记忆，每组建议留哪条，写明这个范围一次最多归档几条。
@@ -430,12 +443,24 @@ pub(crate) async fn reject(
     payload: Result<Json<RejectBody>, JsonRejection>,
 ) -> ApiResult {
     let b = body(payload)?;
-    let store = state.live.store();
-    tcms_write::reject(store, &id, &who.actor(), given(b.note).as_deref())
+    let note = given(b.note);
+    reject_proposal(state.live.store(), &id, &who.actor(), note.as_deref())
+        .await
+        .map(Json)
+}
+
+/// 拒绝一条提议，返回它现在的样子。
+pub async fn reject_proposal(
+    store: &Store,
+    id: &str,
+    actor: &str,
+    note: Option<&str>,
+) -> Result<Value, ApiError> {
+    tcms_write::reject(store, id, actor, note)
         .await
         .map_err(write_error)?;
-    let p = store.get_proposal(&id).await.map_err(store_error)?;
-    Ok(Json(json!({"proposal": p})))
+    let p = store.get_proposal(id).await.map_err(store_error)?;
+    Ok(json!({"proposal": p}))
 }
 
 #[derive(Deserialize)]
