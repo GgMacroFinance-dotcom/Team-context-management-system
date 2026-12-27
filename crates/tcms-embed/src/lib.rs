@@ -3,13 +3,15 @@
 //! - [`Tcms::open`] 打开一个 SQLite 文件和一个上下文仓库，一个进程里只开一次。
 //! - [`Tcms::agent`] 是一个岗位的入口：取上下文包、搜索、读条目、问变化、提议。身份由内核按岗位给，不发令牌。
 //!   行为和 MCP 的五个工具一样，走的是同一份代码。
-//! - [`Tcms::reviewer`] 是人的入口：看提议、批准、拒绝。
+//! - [`Tcms::reviewer`] 是人的入口：看提议、批准、拒绝，导入另一个组织导出的上下文（[`pack`]）。
 //! - [`Tcms::review_page`] 是审核页，挂在内核自己的端口上，用一次性登录码打开。
 //!
 //! **agent 不能批准自己的提议**：[`Agent`] 上没有批准的方法，[`Agent::call`] 也只认那五个工具。所以内核只能把
 //! [`Agent`] 交给员工，[`Reviewer`] 和审核页的登录码只在人点了以后用。
 //!
 //! 内核的 release 构建是 `panic = "abort"`：TCMS 里的 panic 会带走整个进程，见 `docs/architecture.md` 5.1。
+
+pub mod pack;
 
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -69,8 +71,8 @@ pub struct Tcms {
     live: Arc<Live>,
     writer: Writer,
     follow: JoinHandle<()>,
-    /// 上下文仓库里的 `teams.yaml`，打开和 [`Tcms::reindex`] 时读。
-    teams: RwLock<Teams>,
+    /// 上下文仓库里的 `teams.yaml`，打开、[`Tcms::reindex`] 和导入时读。
+    teams: Arc<RwLock<Teams>>,
 }
 
 /// 审核页：路由挂在自己的 HTTP 服务上，`logins` 给打开它的登录码。
@@ -103,7 +105,7 @@ impl Tcms {
         writer.reindex().await.map_err(Error::Index)?;
         let live = Live::load(store).await?;
         let follow = live.spawn_follow();
-        let teams = RwLock::new(read_teams(&writer, &live));
+        let teams = Arc::new(RwLock::new(read_teams(&writer, &live)));
         Ok(Self {
             live,
             writer,
@@ -146,6 +148,7 @@ impl Tcms {
         Ok(Reviewer {
             live: self.live.clone(),
             writer: self.writer.clone(),
+            teams: self.teams.clone(),
             name: one_line("审核的人的名字", name)?,
         })
     }
@@ -172,8 +175,7 @@ impl Tcms {
     pub async fn reindex(&self) -> Result<(), Error> {
         self.writer.reindex().await.map_err(Error::Index)?;
         self.live.refresh().await?;
-        *self.teams.write().unwrap_or_else(PoisonError::into_inner) =
-            read_teams(&self.writer, &self.live);
+        reload_teams(&self.teams, &self.writer, &self.live);
         Ok(())
     }
 
@@ -199,6 +201,10 @@ impl Drop for Tcms {
     fn drop(&mut self) {
         self.follow.abort();
     }
+}
+
+fn reload_teams(teams: &RwLock<Teams>, writer: &Writer, live: &Live) {
+    *teams.write().unwrap_or_else(PoisonError::into_inner) = read_teams(writer, live);
 }
 
 /// 索引到的那个提交里的 `teams.yaml`。没有时是空的；读不了时当没有，写一行日志。
@@ -317,6 +323,7 @@ fn clean(conversation: Option<&str>) -> Option<String> {
 pub struct Reviewer {
     live: Arc<Live>,
     writer: Writer,
+    teams: Arc<RwLock<Teams>>,
     name: String,
 }
 

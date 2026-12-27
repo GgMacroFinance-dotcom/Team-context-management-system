@@ -57,6 +57,11 @@ impl ApiError {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
     }
 
+    /// 给的内容不对。进程内接口（`tcms-embed`）也用。
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid", message)
+    }
+
     pub(crate) fn message(&self) -> &str {
         &self.message
     }

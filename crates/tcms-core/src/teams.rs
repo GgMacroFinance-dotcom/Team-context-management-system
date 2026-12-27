@@ -58,6 +58,25 @@ impl Teams {
         Ok(teams)
     }
 
+    /// 写成 `teams.yaml`。名字都过了 [`valid_name`]，加引号是免得纯数字、`true` 这类名字读回来变了类型。
+    pub fn to_yaml(&self) -> String {
+        let list = |names: &[String]| {
+            let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+            format!("[{}]", quoted.join(", "))
+        };
+        let mut out = String::new();
+        if !self.teams.is_empty() {
+            out.push_str("teams:\n");
+            for (team, def) in &self.teams {
+                out.push_str(&format!("  \"{team}\":\n    roles: {}\n", list(&def.roles)));
+            }
+        }
+        if !self.projects.is_empty() {
+            out.push_str(&format!("projects: {}\n", list(&self.projects)));
+        }
+        out
+    }
+
     /// 岗位属于哪个团队。
     pub fn team_of_role(&self, role: &str) -> Option<&str> {
         self.teams
@@ -91,6 +110,16 @@ mod tests {
         assert!(t.defines(&Scope::Project("q4-report".into())));
         assert!(!t.defines(&Scope::Team("ops".into())));
         assert_eq!(Teams::parse("").unwrap(), Teams::default());
+    }
+
+    #[test]
+    fn writes_what_it_reads() {
+        let t = Teams::parse(
+            "teams:\n  研究:\n    roles: [macro, \"123\"]\n  empty: {}\nprojects: [\"true\", q4]\n",
+        )
+        .unwrap();
+        assert_eq!(Teams::parse(&t.to_yaml()).unwrap(), t);
+        assert_eq!(Teams::default().to_yaml(), "");
     }
 
     #[test]

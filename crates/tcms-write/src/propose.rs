@@ -391,11 +391,21 @@ pub(crate) async fn save_row(
     who: &Identity,
     new: &NewProposal,
 ) -> Result<(ProposalRow, bool), ProposeError> {
-    match store.create_proposal(who, new, MAX_OPEN_PER_AGENT).await? {
+    save_row_up_to(store, who, new, MAX_OPEN_PER_AGENT).await
+}
+
+/// 和 [`save_row`] 一样，自己给没处理的提议的上限。
+pub(crate) async fn save_row_up_to(
+    store: &Store,
+    who: &Identity,
+    new: &NewProposal,
+    max_open: i64,
+) -> Result<(ProposalRow, bool), ProposeError> {
+    match store.create_proposal(who, new, max_open).await? {
         Proposed::New(r) => Ok((r, false)),
         Proposed::Duplicate(r) => Ok((r, true)),
         Proposed::TooMany { open } => invalid(format!(
-            "你还有 {open} 条提议没处理，最多 {MAX_OPEN_PER_AGENT} 条；等人处理了再提"
+            "你还有 {open} 条提议没处理，最多 {max_open} 条；等人处理了再提"
         )),
     }
 }
