@@ -4002,6 +4002,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tcms-embed"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tcms-core",
+ "tcms-git",
+ "tcms-mcp",
+ "tcms-pack",
+ "tcms-review",
+ "tcms-store",
+ "tcms-write",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "tcms-evals"
 version = "0.1.0"
 dependencies = [

@@ -49,6 +49,7 @@ enum Job {
         actor: String,
         author: Author,
     },
+    Reindex,
     Sync {
         author: Author,
         /// 记进 [`Contact::what`]：`sync`（定时）或 `push`（收到远端推送）。
@@ -224,7 +225,8 @@ impl Writer {
         lock(&self.status).clone()
     }
 
-    pub(crate) async fn accept(&self, id: String, opts: AcceptOptions) -> Result<Value, ApiError> {
+    /// 批准一条提议（配的远端由这个线程填）。调用的地方要自己确认是人批准的。
+    pub async fn accept(&self, id: String, opts: AcceptOptions) -> Result<Value, ApiError> {
         self.send(Job::Accept { id, opts }).await
     }
 
@@ -278,6 +280,11 @@ impl Writer {
             author,
         })
         .await
+    }
+
+    /// 把索引带到上下文仓库的 HEAD（仓库里直接加了提交以后调，比如刚导入）。
+    pub async fn reindex(&self) -> Result<(), ApiError> {
+        self.send(Job::Reindex).await.map(|_| ())
     }
 
     /// 和远端同步一次（拉、索引、推），排在批准、改单条的同一个队里。没配远端时什么都不做。
@@ -447,6 +454,12 @@ async fn run(
                 "commit": done.commit,
                 "remote": done.remote,
             }))
+        }
+        Job::Reindex => {
+            tcms_index::reindex(&repo, store, false)
+                .await
+                .map_err(|e| write_error(e.into()))?;
+            Ok(Value::Null)
         }
         Job::Sync { author, what } => {
             let Some(remote) = remote else {

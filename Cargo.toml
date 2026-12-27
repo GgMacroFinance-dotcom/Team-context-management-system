@@ -19,6 +19,7 @@ tcms-search = { path = "crates/tcms-search" }
 tcms-pack = { path = "crates/tcms-pack" }
 tcms-mcp = { path = "crates/tcms-mcp" }
 tcms-write = { path = "crates/tcms-write" }
+tcms-embed = { path = "crates/tcms-embed" }
 tcms-review = { path = "crates/tcms-review" }
 tcms-evals = { path = "crates/tcms-evals" }
 

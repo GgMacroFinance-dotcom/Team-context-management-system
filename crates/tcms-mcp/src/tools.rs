@@ -252,21 +252,23 @@ fn internal(e: impl std::fmt::Display) -> String {
     format!("服务内部出错了：{e}")
 }
 
-#[derive(Deserialize)]
-struct GetArgs {
-    role: String,
-    team: Option<String>,
-    project: Option<String>,
-    task: String,
-    budget_tokens: Option<usize>,
+/// `context_get` 的参数。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GetArgs {
+    /// 要和身份一致。
+    pub role: String,
+    pub team: Option<String>,
+    pub project: Option<String>,
+    pub task: String,
+    pub budget_tokens: Option<usize>,
     /// 调用方手上的条目。服务不记会话，由调用方拿着。
-    seen: Option<Vec<Seen>>,
+    pub seen: Option<Vec<Seen>>,
     /// 调用方自己提的、还没看到结果的提议 id。带了才查库（按主键，只查这个令牌自己提的）。
-    seen_proposals: Option<Vec<String>>,
+    pub seen_proposals: Option<Vec<String>>,
 }
 
 /// 不带 `seen_proposals` 时不查库，只在内存里那一份条目上算，同样的条目和请求输出逐字节相同。
-async fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs) -> Outcome {
+pub async fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs) -> Outcome {
     if a.role != who.role {
         return Err(format!("role 和令牌不一致：这个令牌的岗位是 {}", who.role));
     }
@@ -380,14 +382,15 @@ async fn get(live: &Live, who: &Identity, conversation: Option<&str>, a: GetArgs
     serde_json::to_value(&pack).map_err(internal)
 }
 
-#[derive(Deserialize)]
-struct SearchArgs {
-    query: String,
-    kind: Option<String>,
-    limit: Option<usize>,
+/// `context_search` 的参数。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SearchArgs {
+    pub query: String,
+    pub kind: Option<String>,
+    pub limit: Option<usize>,
 }
 
-fn search(live: &Live, who: &Identity, a: SearchArgs) -> Outcome {
+pub fn search(live: &Live, who: &Identity, a: SearchArgs) -> Outcome {
     if a.query.chars().count() > MAX_QUERY_CHARS {
         return Err(format!("query 太长了，最多 {MAX_QUERY_CHARS} 字"));
     }
@@ -406,14 +409,15 @@ fn search(live: &Live, who: &Identity, a: SearchArgs) -> Outcome {
     Ok(json!({ "hits": hits, "cursor": index.corpus().cursor }))
 }
 
-#[derive(Deserialize)]
-struct ReadArgs {
-    id: String,
-    revision: Option<i32>,
+/// `context_read` 的参数。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ReadArgs {
+    pub id: String,
+    pub revision: Option<i32>,
     /// 这次最多读正文的几个字，不写时读到结尾。
-    max_chars: Option<usize>,
+    pub max_chars: Option<usize>,
     /// 从正文的第几个字读起（从 0 数），默认 0。
-    offset: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 /// 按字（Unicode 字符，`chars()`，和标题 200 字、正文 2 万字一个算法）切正文：从第 `offset` 个字起，
@@ -429,13 +433,13 @@ fn segment(body: &str, offset: usize, max_chars: Option<usize>) -> (&str, usize,
     (part, total, (end < total).then_some(end))
 }
 
-async fn read(live: &Live, who: &Identity, conversation: Option<&str>, a: ReadArgs) -> Outcome {
+pub async fn read(live: &Live, who: &Identity, conversation: Option<&str>, a: ReadArgs) -> Outcome {
     if a.max_chars == Some(0) {
         return Err("max_chars 要大于 0；不写时读到结尾".to_owned());
     }
     let offset = a.offset.unwrap_or(0);
     let missing = || format!("没有这一条：{}", a.id);
-    // 数据库按令牌的范围拦一道（行级安全），这里再查一遍：现在这一版和要的那个版本当时所在的范围都要看得到。
+    // 数据库按令牌的范围拦一道（PostgreSQL 的行级安全，SQLite 的 SQL 条件），这里再查一遍：现在这一版和要的那个版本当时所在的范围都要看得到。
     // 看不到和不存在回答一样。
     let found = live
         .store()
@@ -493,13 +497,14 @@ async fn read(live: &Live, who: &Identity, conversation: Option<&str>, a: ReadAr
     }))
 }
 
-#[derive(Deserialize)]
-struct ChangesArgs {
-    since_cursor: i64,
-    limit: Option<usize>,
+/// `context_changes` 的参数。
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChangesArgs {
+    pub since_cursor: i64,
+    pub limit: Option<usize>,
 }
 
-async fn changes(live: &Live, who: &Identity, a: ChangesArgs) -> Outcome {
+pub async fn changes(live: &Live, who: &Identity, a: ChangesArgs) -> Outcome {
     if a.since_cursor < 0 {
         return Err("since_cursor 不能是负数".to_owned());
     }
@@ -512,7 +517,7 @@ async fn changes(live: &Live, who: &Identity, a: ChangesArgs) -> Outcome {
     serde_json::to_value(&out).map_err(internal)
 }
 
-async fn propose(
+pub async fn propose(
     live: &Live,
     who: &Identity,
     conversation: Option<&str>,
