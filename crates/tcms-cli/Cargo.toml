@@ -19,6 +19,7 @@ clap.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-async-rw"] }
 serde_json.workspace = true
 tcms-core.workspace = true
+tcms-embed.workspace = true
 tcms-git.workspace = true
 tcms-index.workspace = true
 tcms-mcp.workspace = true

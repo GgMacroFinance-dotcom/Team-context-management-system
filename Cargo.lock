@@ -3973,6 +3973,7 @@ dependencies = [
  "rmcp",
  "serde_json",
  "tcms-core",
+ "tcms-embed",
  "tcms-evals",
  "tcms-git",
  "tcms-index",

@@ -1,5 +1,5 @@
 //! `tcms bench read`：造一个内容有变化的上下文仓库（中文词、英文词、数字，常见词出现得多），
-//! 索引进临时 schema，然后量：从 PostgreSQL 取出全部生效条目、建检索索引、编上下文包、带 2000 项 `seen`
+//! 索引进临时 schema，然后量：从数据库取出全部生效条目、建检索索引、编上下文包、带 2000 项 `seen`
 //! 编包（算更新说明）、检索，和找一次晋升候选（审核页“可以晋升的”）。
 //! 编包和检索各跑若干次，报中位数和 p95。数据见 [`super::data`]。
 
@@ -31,7 +31,7 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
 
     let store = Store::connect(&url, &temp_schema())
         .await
-        .context("连接 PostgreSQL")?;
+        .context("连接数据库")?;
     let result = measure(&repo, &store, &mut gen_, requests, budget).await;
     store.drop_schema().await?;
     let m = result?;
@@ -39,7 +39,7 @@ pub async fn run(items: usize, requests: usize, budget: usize, check: bool) -> R
     println!(
         "读的基准：{items} 条、{files} 个文件，编包 {requests} 次（预算 {budget} token），检索 {requests} 次"
     );
-    println!("  从 PostgreSQL 取出生效条目 {:>8.1} 毫秒", ms(m.load));
+    println!("  从数据库取出生效条目     {:>8.1} 毫秒", ms(m.load));
     println!("  建检索索引               {:>8.1} 毫秒", ms(m.build));
     println!(
         "  编上下文包     中位数 {:>6.2} 毫秒   p95 {:>6.2} 毫秒   门槛 p95 {:.0} 毫秒",
