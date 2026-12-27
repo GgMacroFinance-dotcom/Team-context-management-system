@@ -9,11 +9,12 @@
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Type;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+    Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+    params,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -47,6 +48,8 @@ const MIGRATIONS: &[&str] = &[include_str!("../../migrations-sqlite/0001_init.sq
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 /// 别的连接（别的进程）正在写时最多等多久。
 const BUSY: Duration = Duration::from_secs(10);
+/// 等写锁时多久再试一次。
+const BUSY_RETRY: Duration = Duration::from_millis(1);
 /// 同时最多几个读。
 const READERS: usize = 4;
 /// 提交队列的文件锁被别的进程拿着时，多久再试一次。
@@ -90,9 +93,44 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 fn open_connection(path: &Path, create: bool) -> Result<Connection> {
     let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     flags.set(OpenFlags::SQLITE_OPEN_CREATE, create);
-    let conn = Connection::open_with_flags(path, flags)?;
-    conn.busy_timeout(BUSY)?;
+    let mut conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_handler(Some(wait_for_lock(BUSY)))?;
     Ok(conn)
+}
+
+/// 锁被占着时 SQLite 会来问要不要再等；参数是这次等待里已经问过几次。
+///
+/// 不用自带的 `busy_timeout`：它越等越久，最后每 100 毫秒才试一次，另一个写连接提交后马上又开事务时，
+/// 总是错过中间那一小会儿，能一直等到超时。
+fn wait_for_lock(timeout: Duration) -> impl FnMut(i32) -> bool + Send + 'static {
+    let mut started = Instant::now();
+    move |tried| {
+        if tried == 0 {
+            started = Instant::now();
+        }
+        // 按实际过去的时间算，不按次数：睡 1 毫秒实际多久，各系统不一样。
+        if started.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(BUSY_RETRY);
+        true
+    }
+}
+
+/// 换成 WAL 模式。几个进程同时第一次打开时，SQLite 为了避免死锁会不等锁、直接报忙，所以自己重试。
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(())) {
+            Err(e)
+                if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && started.elapsed() < BUSY =>
+            {
+                std::thread::sleep(BUSY_RETRY);
+            }
+            other => return Ok(other?),
+        }
+    }
 }
 
 fn open_writer(path: &Path) -> Result<Connection> {
@@ -102,7 +140,7 @@ fn open_writer(path: &Path) -> Result<Connection> {
     let mut conn = open_connection(path, true)?;
     // 先看版本再动别的：比程序新的库一个字节都不改。
     check_version(&conn)?;
-    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    enable_wal(&conn)?;
     // 提交了就落盘，和 PostgreSQL 一样：提议、审计只在这里有，断电不能丢。
     conn.pragma_update(None, "synchronous", "FULL")?;
     migrate(&mut conn)?;
